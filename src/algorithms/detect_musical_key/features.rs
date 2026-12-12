@@ -207,7 +207,7 @@ pub struct FeatureExtractor {
     activations: Vec<f32>,
     correlations: Vec<f32>,
     reconstruction: Vec<f32>,
-    raw_spectrum: Vec<f32>,
+    whitening_input: Vec<f32>,
     whitened: Vec<f32>,
     scratch_chroma: [f32; 12],
     scratch_bass: [f32; 12],
@@ -230,7 +230,7 @@ impl FeatureExtractor {
             activations: vec![0.0; dictionary.len()],
             correlations: vec![0.0; dictionary.len()],
             reconstruction: vec![0.0; SPECTRUM_BINS],
-            raw_spectrum: vec![0.0; SPECTRUM_BINS],
+            whitening_input: vec![0.0; SPECTRUM_BINS],
             whitened: vec![0.0; SPECTRUM_BINS],
             scratch_chroma: [0.0; 12],
             scratch_bass: [0.0; 12],
@@ -280,10 +280,9 @@ impl FeatureExtractor {
                 harmonicity += value;
                 value
             };
-            self.whitened[index] = enhanced;
+            self.whitening_input[index] = enhanced;
         }
         let mut harmonicity = (harmonicity / source_energy.max(1.0e-10)).clamp(0.0, 1.0);
-        self.raw_spectrum.copy_from_slice(spectrum);
         self.apply_whitening();
         let hpcp = extract_hpcp(&self.whitened, tuning_cents);
         self.scratch_chroma.fill(0.0);
@@ -337,15 +336,15 @@ impl FeatureExtractor {
     }
 
     fn apply_whitening(&mut self) {
-        let average = self.whitened.iter().sum::<f32>() / SPECTRUM_BINS as f32;
-        let maximum = self.whitened.iter().copied().fold(0.0f32, f32::max);
+        let input = &self.whitening_input;
+        let average = input.iter().sum::<f32>() / SPECTRUM_BINS as f32;
+        let maximum = input.iter().copied().fold(0.0f32, f32::max);
         let floor = (average * 0.12).max(maximum * 0.002).max(1.0e-8);
-        self.whitened.copy_from_slice(&self.raw_spectrum);
-        for index in 0..SPECTRUM_BINS {
+        for (index, output) in self.whitened.iter_mut().enumerate() {
             let low = index.saturating_sub(10);
             let high = (index + 10).min(SPECTRUM_BINS - 1);
-            let local = self.raw_spectrum[low..=high].iter().sum::<f32>() / (high - low + 1) as f32;
-            self.whitened[index] = (self.raw_spectrum[index] / local.max(floor)).clamp(0.0, 5.0);
+            let local = input[low..=high].iter().sum::<f32>() / (high - low + 1) as f32;
+            *output = (input[index] / local.max(floor)).clamp(0.0, 5.0);
         }
     }
 
@@ -500,7 +499,7 @@ fn extract_hpcp(spectrum: &[f32], tuning_cents: f64) -> [f32; 12] {
     }
     for (index, peak) in peaks[..peak_count].iter().enumerate() {
         let pitch = pitch_bin(peak.frequency, tuning_cents);
-        let class_position = pitch.rem_euclid(12.0) * 3.0;
+        let class_position = pitch.rem_euclid(12.0) * 3.0 + 1.0;
         let lower = class_position.floor() as usize % 36;
         let fraction = (class_position - class_position.floor()) as f32;
         let harmonic_discount = peaks[..index]
@@ -632,5 +631,57 @@ fn smooth_fade_down(value: f32, full_until: f32, empty_after: f32) -> f32 {
     } else {
         let position = (value - full_until) / (empty_after - full_until);
         1.0 - position * position * (3.0 - 2.0 * position)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note_position(midi: f64) -> f64 {
+        bin_index(440.0 * 2.0_f64.powf((midi - 69.0) / 12.0))
+    }
+
+    fn spectral_peak(bin: usize, position: f64, width: f64) -> f32 {
+        (-0.5 * ((bin as f64 - position) / width).powi(2)).exp() as f32
+    }
+
+    #[test]
+    fn chroma_bins_are_centered_on_each_semitone() {
+        for pitch_class in 0..12 {
+            for detuning in [-0.55, -0.45, -0.25, 0.25, 0.45, 0.55] {
+                let midi = 60.0 + pitch_class as f64 + detuning;
+                let position = note_position(midi);
+                let spectrum: [f32; SPECTRUM_BINS] =
+                    std::array::from_fn(|bin| spectral_peak(bin, position, 1.0));
+                let chroma = extract_hpcp(&spectrum, 0.0);
+                let expected = midi.round() as usize % 12;
+
+                assert!(chroma[expected] > 0.5, "MIDI {midi}: {chroma:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn harmonic_separation_preserves_more_tone_evidence_through_whitening() {
+        let tone_position = note_position(60.0);
+        let transient_position = note_position(63.0);
+        let tone: Vec<_> = (0..SPECTRUM_BINS)
+            .map(|bin| spectral_peak(bin, tone_position, 1.0))
+            .collect();
+        let mixed: Vec<_> = tone
+            .iter()
+            .enumerate()
+            .map(|(bin, &value)| value + 1.5 * spectral_peak(bin, transient_position, 3.0))
+            .collect();
+        let mut spectra = VecDeque::from(vec![tone; 5]);
+        spectra[2] = mixed;
+
+        let mut extractor = FeatureExtractor::new(false);
+        let (unmasked, _) = extractor.frame(&spectra[2], &spectra, 0.0, 0, false, 0.0);
+        let (masked, _) = extractor.frame(&spectra[2], &spectra, 0.0, 0, true, 0.0);
+
+        assert!(masked.chroma[0] > unmasked.chroma[0] + 0.1);
+        assert!(masked.chroma[3] < unmasked.chroma[3] - 0.1);
     }
 }

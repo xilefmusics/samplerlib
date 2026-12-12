@@ -81,6 +81,21 @@ dependencies:
 samplerlib = { version = "0.1.0", default-features = false, features = ["detect-beat-offset", "detect-musical-key", "process-voice-cue"] }
 ```
 
+## Profile detection on an MP3
+
+With `resources/example_key_F_sharp_bpm_78.mp3` in your checkout, run:
+
+```sh
+cargo run --release --example mp3_detection_profile --features detect-musical-key,detect-beat-offset
+```
+
+Pass `-- path/to/track.mp3 120` to use another file and supply its tempo in BPM.
+The example decodes and mixes the audio to mono before timing each detector.
+It reports the key family, beat offset in samples and milliseconds, wall time,
+and peak live Rust heap use for each detector. On macOS and Linux it also reports
+process CPU time for each detector and peak resident memory for the whole run,
+including decoding.
+
 ## Documentation
 
 - [Usage guide](docs/guide.md): playback, controllers, tracks, cues, pads,

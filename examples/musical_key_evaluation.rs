@@ -1,12 +1,13 @@
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use samplerlib::algorithms::{
     detect_musical_key, DetectMusicalKeyConfig, KeyScoringWeights, MusicalKey,
 };
+
+#[path = "support/tracking_allocator.rs"]
+mod tracking_allocator;
 
 const ALL_KEYS: [MusicalKey; 12] = [
     MusicalKey::C,
@@ -22,50 +23,6 @@ const ALL_KEYS: [MusicalKey; 12] = [
     MusicalKey::ASharp,
     MusicalKey::B,
 ];
-
-struct TrackingAllocator;
-
-static CURRENT_BYTES: AtomicUsize = AtomicUsize::new(0);
-static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-#[global_allocator]
-static ALLOCATOR: TrackingAllocator = TrackingAllocator;
-
-unsafe impl GlobalAlloc for TrackingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        if !pointer.is_null() {
-            record_allocation(layout.size());
-        }
-        pointer
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc_zeroed(layout) };
-        if !pointer.is_null() {
-            record_allocation(layout.size());
-        }
-        pointer
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) };
-        CURRENT_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let replacement = unsafe { System.realloc(pointer, layout, new_size) };
-        if !replacement.is_null() {
-            let current = CURRENT_BYTES.load(Ordering::Relaxed);
-            let adjusted = current
-                .saturating_sub(layout.size())
-                .saturating_add(new_size);
-            CURRENT_BYTES.store(adjusted, Ordering::Relaxed);
-            record_peak(adjusted);
-        }
-        replacement
-    }
-}
 
 struct Recording {
     label: Option<MusicalKey>,
@@ -91,6 +48,7 @@ struct Metrics {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracking_allocator::reset_peak();
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     if arguments.is_empty() || arguments.len() > 2 {
         return Err(
@@ -117,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let metrics = evaluate_synthetic(stage.config)?;
             print_metrics(stage.name, &metrics);
         }
-        let peak = PEAK_BYTES.load(Ordering::Relaxed);
+        let peak = tracking_allocator::peak_bytes();
         println!(
             "peak tracked allocations: {:.2} MiB",
             peak as f64 / 1_048_576.0
@@ -141,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let metrics = evaluate(&recordings, stage.config)?;
         print_metrics(stage.name, &metrics);
     }
-    let peak = PEAK_BYTES.load(Ordering::Relaxed);
+    let peak = tracking_allocator::peak_bytes();
     println!(
         "peak tracked allocations: {:.2} MiB",
         peak as f64 / 1_048_576.0
@@ -429,21 +387,5 @@ fn weights(
         harmonic_progression,
         bass,
         temporal,
-    }
-}
-
-fn record_allocation(size: usize) {
-    let current = CURRENT_BYTES.fetch_add(size, Ordering::Relaxed) + size;
-    record_peak(current);
-}
-
-fn record_peak(current: usize) {
-    let mut peak = PEAK_BYTES.load(Ordering::Relaxed);
-    while current > peak {
-        match PEAK_BYTES.compare_exchange_weak(peak, current, Ordering::Relaxed, Ordering::Relaxed)
-        {
-            Ok(_) => break,
-            Err(actual) => peak = actual,
-        }
     }
 }

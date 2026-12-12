@@ -923,6 +923,7 @@ name = "samplerlib"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "libc",
  "ogg",
  "opus-rs",
  "realfft",

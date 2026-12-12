@@ -37,6 +37,11 @@ name = "musical_key_evaluation"
 path = "examples/musical_key_evaluation.rs"
 required-features = ["detect-musical-key"]
 
+[[example]]
+name = "mp3_detection_profile"
+path = "examples/mp3_detection_profile.rs"
+required-features = ["sampler", "detect-beat-offset", "detect-musical-key"]
+
 [features]
 default = ["sampler"]
 sampler = [
@@ -69,3 +74,6 @@ rubato = { version = "0.16.2", optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
 serde_json = { version = "1.0", optional = true }
 thiserror = { version = "2.0", optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+libc = "0.2"
