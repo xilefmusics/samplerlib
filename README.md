@@ -1,6 +1,6 @@
 # samplerlib
 
-[![CI](https://github.com/xilefmusics/samplelib/actions/workflows/rust.yml/badge.svg)](https://github.com/xilefmusics/samplelib/actions/workflows/rust.yml)
+[![CI](https://github.com/xilefmusics/samplerlib/actions/workflows/rust.yml/badge.svg)](https://github.com/xilefmusics/samplerlib/actions/workflows/rust.yml)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
 
 `samplerlib` is a Rust audio library for live playback and audio preparation.
@@ -33,7 +33,7 @@ cargo add samplerlib@0.1.0
 ```
 
 To build from the repository instead, use
-`cargo add --git https://github.com/xilefmusics/samplelib samplerlib`.
+`cargo add --git https://github.com/xilefmusics/samplerlib samplerlib`.
 
 ## Quick start
 
