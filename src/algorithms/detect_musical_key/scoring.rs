@@ -593,27 +593,26 @@ fn transition_fit_candidates(
 ) -> f64 {
     let from_fit = chord_fit_candidate(tonic, minor, from, from_bass);
     let to_fit = chord_fit_candidate(tonic, minor, to, to_bass);
-    let tonic_pc = if minor { (tonic + 12) % 12 } else { tonic };
-    let from_degree = (from.root as usize + 12 - tonic_pc) % 12;
-    let to_degree = (to.root as usize + 12 - tonic_pc) % 12;
+    let from_interval = (from.root as usize + 12 - tonic) % 12;
+    let to_interval = (to.root as usize + 12 - tonic) % 12;
     let function = if minor {
-        match (from_degree, to_degree) {
-            (4, 0) => 0.35,
-            (3, 4) => 0.22,
-            (5, 2) => 0.16,
-            (2, 6) => 0.12,
-            (6, 0) => 0.20,
+        match (from_interval, to_interval) {
+            (7, 0) => 0.35,
+            (5, 7) => 0.22,
+            (8, 3) => 0.16,
+            (3, 10) => 0.12,
+            (10, 0) => 0.20,
             (0, 5) => 0.10,
             _ => 0.0,
         }
     } else {
-        match (from_degree, to_degree) {
-            (4, 0) => 0.35,
-            (3, 0) => 0.25,
-            (1, 4) => 0.22,
-            (4, 9) => 0.20,
+        match (from_interval, to_interval) {
+            (7, 0) => 0.35,
+            (5, 0) => 0.25,
+            (2, 7) => 0.22,
+            (7, 9) => 0.20,
             (9, 5) => 0.15,
-            (0, 4) => 0.10,
+            (0, 7) => 0.10,
             _ => 0.0,
         }
     };
@@ -1010,5 +1009,64 @@ fn empty_result() -> ScoringResult {
         tonal_consistency: 0.0,
         harmonicity: 0.0,
         key_segments: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progression_rewards_tonic_relative_semitone_intervals() {
+        let major = [
+            (7, 0, 0.35),
+            (5, 0, 0.25),
+            (2, 7, 0.22),
+            (7, 9, 0.20),
+            (9, 5, 0.15),
+            (0, 7, 0.10),
+            (4, 0, 0.0),
+        ];
+        let minor = [
+            (7, 0, 0.35),
+            (5, 7, 0.22),
+            (8, 3, 0.16),
+            (3, 10, 0.12),
+            (10, 0, 0.20),
+            (0, 5, 0.10),
+            (4, 0, 0.0),
+        ];
+
+        for tonic in 0..12 {
+            for (minor, transitions) in [(false, major), (true, minor)] {
+                for (from, to, expected_bonus) in transitions {
+                    let from_chord = ChordCandidate {
+                        root: ((tonic + from) % 12) as u8,
+                        ..ChordCandidate::default()
+                    };
+                    let to_chord = ChordCandidate {
+                        root: ((tonic + to) % 12) as u8,
+                        quality: u8::from(minor),
+                        ..ChordCandidate::default()
+                    };
+                    let chord_fit = chord_fit_candidate(tonic, minor, &from_chord, from_chord.root)
+                        + chord_fit_candidate(tonic, minor, &to_chord, to_chord.root);
+                    let score = transition_fit_candidates(
+                        tonic,
+                        minor,
+                        &from_chord,
+                        &to_chord,
+                        from_chord.root,
+                        to_chord.root,
+                    );
+                    let bonus = score - 0.45 * chord_fit;
+
+                    assert!(
+                        (bonus - expected_bonus).abs() < 1e-10,
+                        "tonic={tonic}, minor={minor}, {from}->{to}: expected {expected_bonus}, got {bonus}"
+                    );
+                }
+            }
+        }
     }
 }
