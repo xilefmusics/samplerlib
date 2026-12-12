@@ -4,6 +4,13 @@ Notable changes to samplerlib are recorded here.
 
 ## Unreleased
 
+## 0.1.1
+
+- Add an MP3 profiling example for musical key and beat offset detection.
+- Refine musical key detection by preserving harmonic separation during
+  whitening, centering chroma bins, and correcting cadence scoring.
+- Update repository links to point to `xilefmusics/samplerlib`.
+
 ## 0.1.0
 
 First release of `samplerlib`.
