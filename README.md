@@ -29,7 +29,7 @@ The crate is currently `0.1.x`; its public API may change before `1.0`.
 Install the crates.io release:
 
 ```sh
-cargo add samplerlib@0.1.0
+cargo add samplerlib@0.1.1
 ```
 
 To build from the repository instead, use
@@ -78,7 +78,7 @@ The algorithm features can be built without the sampler and its audio device
 dependencies:
 
 ```toml
-samplerlib = { version = "0.1.0", default-features = false, features = ["detect-beat-offset", "detect-musical-key", "process-voice-cue"] }
+samplerlib = { version = "0.1.1", default-features = false, features = ["detect-beat-offset", "detect-musical-key", "process-voice-cue"] }
 ```
 
 ## Profile detection on an MP3
