@@ -1,0 +1,75 @@
+name: Rust
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  release:
+    types: [ published ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y g++ libasound2-dev libclang-dev pkg-config
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint with Clippy (treat warnings as errors)
+        run: cargo clippy --all-features -- -D warnings
+      - name: Type check
+        run: cargo check
+      - name: Run tests
+        run: cargo test --verbose
+      - name: Check standalone algorithms
+        run: cargo clippy --no-default-features --features detect-beat-offset,detect-musical-key,process-voice-cue -- -D warnings
+      - name: Build documentation
+        run: cargo doc --no-deps --all-features
+      - name: Verify the release package
+        run: cargo package --locked --all-features
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit dependencies
+        run: cargo audit
+
+  publish:
+    name: Publish to crates.io
+    if: github.event_name == 'release' && github.event.action == 'published'
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y g++ libasound2-dev libclang-dev pkg-config
+      - name: Verify release tag matches Cargo.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [[ ! "$tag_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag '$GITHUB_REF_NAME' is not a stable semantic version."
+            exit 1
+          fi
+
+          package_version="$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "samplerlib") | .version')"
+          if [[ "$package_version" != "$tag_version" ]]; then
+            echo "::error::Release tag '$tag_version' does not match Cargo.toml version '$package_version'."
+            exit 1
+          fi
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [[ -z "$CARGO_REGISTRY_TOKEN" ]]; then
+            echo "::error::Set the CARGO_REGISTRY_TOKEN Actions secret before publishing."
+            exit 1
+          fi
+          cargo publish --locked
