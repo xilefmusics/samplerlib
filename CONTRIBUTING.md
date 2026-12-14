@@ -22,7 +22,7 @@ cargo fmt --all -- --check
 cargo clippy --all-features -- -D warnings
 cargo check
 cargo test --verbose
-cargo clippy --no-default-features --features detect-beat-offset,detect-musical-key,process-voice-cue -- -D warnings
+cargo clippy --no-default-features --features detect-beat-offset,detect-bpm,detect-musical-key,process-voice-cue -- -D warnings
 cargo doc --no-deps --all-features
 cargo package --locked --all-features
 cargo install cargo-audit --locked

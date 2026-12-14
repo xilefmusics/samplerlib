@@ -55,6 +55,7 @@ sampler = [
     "dep:thiserror",
 ]
 detect-beat-offset = ["dep:realfft"]
+detect-bpm = ["dep:realfft"]
 detect-musical-key = ["dep:realfft", "dep:rubato"]
 process-voice-cue = ["dep:realfft", "dep:signalsmith-stretch", "dep:symphonia"]
 wasm = ["sampler", "cpal/wasm-bindgen"]
