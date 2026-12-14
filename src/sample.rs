@@ -1,17 +1,19 @@
 #[cfg(feature = "sampler")]
 use std::fs;
+#[cfg(any(feature = "sampler", feature = "bin", feature = "audio-reader"))]
+use std::fs::File;
 #[cfg(feature = "sampler")]
 use std::io::Write;
 use std::io::{self, Cursor};
-#[cfg(feature = "sampler")]
+#[cfg(any(feature = "sampler", feature = "bin", feature = "audio-reader"))]
 use std::path::Path;
 #[cfg(feature = "sampler")]
 use std::sync::LazyLock;
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::codecs::{Decoder, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::formats::{FormatOptions, FormatReader};
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
@@ -188,168 +190,208 @@ impl Sample {
     }
 }
 
+const AUDIO_CHUNK_FRAMES: usize = 4_096;
+
+pub struct AudioChunkReader {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+    sample_rate: u32,
+    channels: u16,
+    pending_samples: Vec<f32>,
+    pending_offset: usize,
+    finished: bool,
+}
+
+impl AudioChunkReader {
+    #[cfg(any(feature = "sampler", feature = "bin", feature = "audio-reader"))]
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(extension.as_str(), "wav" | "mp3") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "supported audio file extensions are .wav and .mp3",
+            ));
+        }
+        Self::from_source(Box::new(File::open(path)?), &extension)
+    }
+
+    pub const fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub const fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    pub fn read_chunk(&mut self) -> io::Result<Option<Vec<f32>>> {
+        let max_samples = AUDIO_CHUNK_FRAMES
+            .checked_mul(usize::from(self.channels))
+            .ok_or_else(|| invalid_data("audio chunk size overflows".into()))?;
+
+        while self.pending_samples.len() - self.pending_offset < max_samples && !self.finished {
+            self.compact_pending();
+            if !self.read_next_packet()? {
+                break;
+            }
+        }
+
+        let available = self.pending_samples.len() - self.pending_offset;
+        if available == 0 {
+            return Ok(None);
+        }
+        let sample_count = available.min(max_samples);
+        if !sample_count.is_multiple_of(usize::from(self.channels)) {
+            return Err(invalid_data("decoded audio ends in a partial frame".into()));
+        }
+        let chunk =
+            self.pending_samples[self.pending_offset..self.pending_offset + sample_count].to_vec();
+        self.pending_offset += sample_count;
+        Ok(Some(chunk))
+    }
+
+    fn from_bytes(bytes: Vec<u8>, extension: &str) -> io::Result<Self> {
+        Self::from_source(Box::new(Cursor::new(bytes)), extension)
+    }
+
+    fn from_source(source: Box<dyn MediaSource>, extension: &str) -> io::Result<Self> {
+        let source = MediaSourceStream::new(source, Default::default());
+        let mut hint = Hint::new();
+        hint.with_extension(extension);
+        let probed = symphonia::default::get_probe()
+            .format(
+                &hint,
+                source,
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            )
+            .map_err(symphonia_error)?;
+        let format = probed.format;
+        let track = format
+            .default_track()
+            .ok_or_else(|| invalid_data("audio contains no default track".into()))?;
+        let track_id = track.id;
+        let codec_params = track.codec_params.clone();
+        let decoder = symphonia::default::get_codecs()
+            .make(&codec_params, &DecoderOptions::default())
+            .map_err(symphonia_error)?;
+        let mut reader = Self {
+            format,
+            decoder,
+            track_id,
+            sample_rate: 0,
+            channels: 0,
+            pending_samples: Vec::new(),
+            pending_offset: 0,
+            finished: false,
+        };
+        if !reader.read_next_packet()? {
+            return Err(invalid_data("audio contains no audio".into()));
+        }
+        Ok(reader)
+    }
+
+    fn read_next_packet(&mut self) -> io::Result<bool> {
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(packet) => packet,
+                Err(SymphoniaError::IoError(error))
+                    if error.kind() == io::ErrorKind::UnexpectedEof =>
+                {
+                    self.finished = true;
+                    return Ok(false);
+                }
+                Err(error) => return Err(symphonia_error(error)),
+            };
+            if packet.track_id() != self.track_id {
+                continue;
+            }
+            let audio = self.decoder.decode(&packet).map_err(symphonia_error)?;
+            let spec = *audio.spec();
+            let channels = spec.channels.count();
+            if spec.rate == 0 || channels == 0 {
+                return Err(invalid_data(
+                    "audio has an invalid sample rate or channel count".into(),
+                ));
+            }
+            let channels = u16::try_from(channels)
+                .map_err(|_| invalid_data("audio has too many audio channels".into()))?;
+            if self.sample_rate != 0 && (self.sample_rate != spec.rate || self.channels != channels)
+            {
+                return Err(invalid_data(
+                    "audio changes sample rate or channel count during decoding".into(),
+                ));
+            }
+
+            let mut decoded = SampleBuffer::<f32>::new(audio.capacity() as u64, spec);
+            decoded.copy_interleaved_ref(audio);
+            let samples = decoded.samples();
+            if samples.is_empty() {
+                continue;
+            }
+            if !samples.len().is_multiple_of(usize::from(channels)) {
+                return Err(invalid_data("decoded audio ends in a partial frame".into()));
+            }
+            self.sample_rate = spec.rate;
+            self.channels = channels;
+            self.pending_samples
+                .try_reserve(samples.len())
+                .map_err(|_| io::Error::other("could not allocate decoded audio chunk"))?;
+            self.pending_samples.extend(samples.iter().map(|sample| {
+                if sample.is_finite() {
+                    sample.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            }));
+            return Ok(true);
+        }
+    }
+
+    fn compact_pending(&mut self) {
+        if self.pending_offset == self.pending_samples.len() {
+            self.pending_samples.clear();
+            self.pending_offset = 0;
+        } else if self.pending_offset > 0 {
+            let remaining = self.pending_samples.len() - self.pending_offset;
+            self.pending_samples.copy_within(self.pending_offset.., 0);
+            self.pending_samples.truncate(remaining);
+            self.pending_offset = 0;
+        }
+    }
+}
+
 pub fn decode_wave(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>), io::Error> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(invalid_data("not a RIFF/WAVE file".into()));
     }
-
-    let mut offset = 12usize;
-    let mut format = None;
-    let mut data = None;
-    while offset.checked_add(8).is_some_and(|end| end <= bytes.len()) {
-        let id = &bytes[offset..offset + 4];
-        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
-        let body_start = offset + 8;
-        let body_end = body_start
-            .checked_add(size)
-            .filter(|&end| end <= bytes.len())
-            .ok_or_else(|| invalid_data("truncated WAV chunk".into()))?;
-        let body = &bytes[body_start..body_end];
-
-        match id {
-            b"fmt " if body.len() >= 16 => {
-                let encoding = u16::from_le_bytes(body[0..2].try_into().unwrap());
-                let encoding = if encoding == 0xfffe {
-                    wave_extensible_encoding(body)?
-                } else {
-                    encoding
-                };
-                format = Some((
-                    encoding,
-                    u16::from_le_bytes(body[2..4].try_into().unwrap()),
-                    u32::from_le_bytes(body[4..8].try_into().unwrap()),
-                    u16::from_le_bytes(body[14..16].try_into().unwrap()),
-                ));
-            }
-            b"data" => data = Some(body),
-            _ => {}
-        }
-
-        offset = body_end + (size & 1);
-    }
-
-    let (encoding, channels, sample_rate, bits) =
-        format.ok_or_else(|| invalid_data("missing WAV format chunk".into()))?;
-    let data = data.ok_or_else(|| invalid_data("missing WAV data chunk".into()))?;
-    if channels == 0 || sample_rate == 0 {
-        return Err(invalid_data(
-            "sample rate and channel count must be nonzero".into(),
-        ));
-    }
-
-    let bytes_per_sample = usize::from(bits).div_ceil(8);
-    if bytes_per_sample == 0 {
-        return Err(invalid_data("invalid sample width".into()));
-    }
-    if !matches!((encoding, bits), (1, 8 | 16 | 24 | 32) | (3, 32 | 64)) {
-        return Err(invalid_data(format!(
-            "unsupported WAV encoding {encoding} at {bits} bits"
-        )));
-    }
-    if data.len() % bytes_per_sample != 0 {
-        return Err(invalid_data("WAV data ends in a partial sample".into()));
-    }
-
-    let mut samples = Vec::with_capacity(data.len() / bytes_per_sample);
-    for sample in data.chunks_exact(bytes_per_sample) {
-        let value = match (encoding, bits) {
-            (1, 8) => (f32::from(sample[0]) - 128.0) / 128.0,
-            (1, 16) => f32::from(i16::from_le_bytes(sample.try_into().unwrap())) / 32768.0,
-            (1, 24) => {
-                let unsigned = u32::from(sample[0])
-                    | (u32::from(sample[1]) << 8)
-                    | (u32::from(sample[2]) << 16);
-                let signed = if unsigned & 0x80_0000 != 0 {
-                    (unsigned | 0xff00_0000) as i32
-                } else {
-                    unsigned as i32
-                };
-                signed as f32 / 8_388_608.0
-            }
-            (1, 32) => i32::from_le_bytes(sample.try_into().unwrap()) as f32 / 2_147_483_648.0,
-            (3, 32) => f32::from_le_bytes(sample.try_into().unwrap()),
-            (3, 64) => f64::from_le_bytes(sample.try_into().unwrap()) as f32,
-            _ => unreachable!("encoding validated above"),
-        };
-        samples.push(if value.is_finite() {
-            value.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        });
-    }
-
-    if samples.is_empty() || samples.len() % usize::from(channels) != 0 {
-        return Err(invalid_data("WAV contains no complete audio frames".into()));
-    }
-
-    Ok((sample_rate, channels, samples))
+    collect_audio(AudioChunkReader::from_bytes(bytes.to_vec(), "wav")?)
 }
 
 pub fn decode_mp3(bytes: Vec<u8>) -> Result<(u32, u16, Vec<f32>), io::Error> {
-    let source = Box::new(Cursor::new(bytes));
-    let source = MediaSourceStream::new(source, Default::default());
-    let mut hint = Hint::new();
-    hint.with_extension("mp3");
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            source,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .map_err(symphonia_error)?;
-    let mut format = probed.format;
-    let track = format
-        .default_track()
-        .ok_or_else(|| invalid_data("MP3 contains no audio track".into()))?;
-    let track_id = track.id;
-    let codec_params = track.codec_params.clone();
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&codec_params, &DecoderOptions::default())
-        .map_err(symphonia_error)?;
-    let mut sample_rate = None;
-    let mut channel_count = None;
+    collect_audio(AudioChunkReader::from_bytes(bytes, "mp3")?)
+}
+
+fn collect_audio(mut reader: AudioChunkReader) -> io::Result<(u32, u16, Vec<f32>)> {
+    let sample_rate = reader.sample_rate();
+    let channels = reader.channels();
     let mut samples = Vec::new();
-
-    loop {
-        let packet = match format.next_packet() {
-            Ok(packet) => packet,
-            Err(SymphoniaError::IoError(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                break;
-            }
-            Err(error) => return Err(symphonia_error(error)),
-        };
-        if packet.track_id() != track_id {
-            continue;
-        }
-        let audio = decoder.decode(&packet).map_err(symphonia_error)?;
-        let spec = *audio.spec();
-        let channels = spec.channels.count();
-        if spec.rate == 0 || channels == 0 {
-            return Err(invalid_data("MP3 has an invalid audio format".into()));
-        }
-        if sample_rate.is_some_and(|rate| rate != spec.rate)
-            || channel_count.is_some_and(|count| count != channels)
-        {
-            return Err(invalid_data(
-                "MP3 changes sample rate or channel count during playback".into(),
-            ));
-        }
-        sample_rate = Some(spec.rate);
-        channel_count = Some(channels);
-        let mut buffer = SampleBuffer::<f32>::new(audio.capacity() as u64, spec);
-        buffer.copy_interleaved_ref(audio);
-        samples.extend_from_slice(buffer.samples());
+    while let Some(chunk) = reader.read_chunk()? {
+        samples
+            .try_reserve(chunk.len())
+            .map_err(|_| io::Error::other("could not allocate decoded audio"))?;
+        samples.extend_from_slice(&chunk);
     }
-
-    let sample_rate = sample_rate.ok_or_else(|| invalid_data("MP3 contains no audio".into()))?;
-    let channels = channel_count.ok_or_else(|| invalid_data("MP3 contains no audio".into()))?;
-    let channels = u16::try_from(channels)
-        .map_err(|_| invalid_data("MP3 has too many audio channels".into()))?;
-    if samples.is_empty() || !samples.len().is_multiple_of(usize::from(channels)) {
-        return Err(invalid_data("MP3 contains no complete audio frames".into()));
+    if samples.is_empty() {
+        return Err(invalid_data(
+            "audio contains no complete audio frames".into(),
+        ));
     }
-
     Ok((sample_rate, channels, samples))
 }
 
@@ -360,21 +402,6 @@ fn symphonia_error(error: SymphoniaError) -> io::Error {
     }
 }
 
-fn wave_extensible_encoding(body: &[u8]) -> io::Result<u16> {
-    let tail = [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
-    if body.len() < 40
-        || !(22..=body.len() - 18).contains(&usize::from(u16::from_le_bytes(
-            body[16..18].try_into().unwrap(),
-        )))
-        || body[26..40] != tail
-    {
-        return Err(invalid_data(
-            "unsupported WAVE_FORMAT_EXTENSIBLE subtype".into(),
-        ));
-    }
-    Ok(u16::from_le_bytes(body[24..26].try_into().unwrap()))
-}
-
 #[cfg(feature = "sampler")]
 fn invalid_input(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -382,4 +409,103 @@ fn invalid_input(message: String) -> io::Error {
 
 fn invalid_data(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(all(
+    test,
+    any(feature = "sampler", feature = "bin", feature = "audio-reader")
+))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn stereo_wave(frame_count: usize) -> Vec<u8> {
+        let data_len = u32::try_from(frame_count * 4).unwrap();
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&8_000u32.to_le_bytes());
+        bytes.extend_from_slice(&32_000u32.to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for index in 0..frame_count {
+            let left = (index as i16).wrapping_mul(13);
+            let right = (index as i16).wrapping_mul(-7);
+            bytes.extend_from_slice(&left.to_le_bytes());
+            bytes.extend_from_slice(&right.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn temporary_audio_path(extension: &str) -> std::path::PathBuf {
+        let sequence = TEST_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "samplerlib-reader-{}-{sequence}.{extension}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn wav_reader_returns_bounded_interleaved_chunks_and_decode_collects_them() {
+        let frame_count = AUDIO_CHUNK_FRAMES + 1_904;
+        let bytes = stereo_wave(frame_count);
+        let expected = decode_wave(&bytes).unwrap();
+        let path = temporary_audio_path("wav");
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut reader = AudioChunkReader::open(&path).unwrap();
+        assert_eq!(reader.sample_rate(), 8_000);
+        assert_eq!(reader.channels(), 2);
+        let mut actual = Vec::new();
+        let mut chunk_count = 0;
+        while let Some(chunk) = reader.read_chunk().unwrap() {
+            assert!(!chunk.is_empty());
+            assert!(chunk.len() <= AUDIO_CHUNK_FRAMES * 2);
+            assert_eq!(chunk.len() % 2, 0);
+            actual.extend_from_slice(&chunk);
+            chunk_count += 1;
+        }
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(chunk_count > 1);
+        assert_eq!(actual, expected.2);
+        assert_eq!(expected.0, 8_000);
+        assert_eq!(expected.1, 2);
+    }
+
+    #[test]
+    fn mp3_reader_and_whole_buffer_decoder_return_the_same_samples() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/example_key_F_sharp_bpm_78.mp3");
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let expected = decode_mp3(bytes).unwrap();
+        let mut reader = AudioChunkReader::open(path).unwrap();
+        assert_eq!(reader.sample_rate(), expected.0);
+        assert_eq!(reader.channels(), expected.1);
+        let mut actual = Vec::new();
+        while let Some(chunk) = reader.read_chunk().unwrap() {
+            assert!(chunk.len() <= AUDIO_CHUNK_FRAMES * usize::from(expected.1));
+            assert!(chunk.len().is_multiple_of(usize::from(expected.1)));
+            actual.extend_from_slice(&chunk);
+        }
+        assert_eq!(actual, expected.2);
+    }
+
+    #[test]
+    fn reader_rejects_unsupported_extensions_and_invalid_wave_bytes() {
+        let error = AudioChunkReader::open("unsupported.ogg").err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let error = decode_wave(b"not a wave file").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 }

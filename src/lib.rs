@@ -5,9 +5,12 @@ pub mod cuebank;
 pub mod devices {
     pub use crate::sampler::AudioDevice;
 }
-#[cfg(feature = "sampler")]
+#[cfg(any(feature = "sampler", feature = "bin", feature = "audio-reader"))]
 pub mod sample;
-#[cfg(all(feature = "process-voice-cue", not(feature = "sampler")))]
+#[cfg(all(
+    feature = "process-voice-cue",
+    not(any(feature = "sampler", feature = "bin", feature = "audio-reader"))
+))]
 mod sample;
 #[cfg(feature = "sampler")]
 pub mod sampler;
