@@ -3,7 +3,7 @@ pub mod detect_beat_offset_stream;
 #[cfg(feature = "detect-bpm")]
 mod detect_bpm;
 #[cfg(feature = "detect-musical-key")]
-mod detect_musical_key;
+pub mod detect_musical_key_stream;
 #[cfg(feature = "process-voice-cue")]
 mod process_voice_cue;
 
@@ -18,9 +18,9 @@ pub use detect_bpm::{
     TempoCandidate, TempoSegment,
 };
 #[cfg(feature = "detect-musical-key")]
-pub use detect_musical_key::{
-    detect_musical_key, DetectMusicalKeyConfig, DetectMusicalKeyError, DetectMusicalKeyResult,
-    KeyScoringWeights, MusicalKey, MusicalKeyCandidate, MusicalKeySegment,
+pub use detect_musical_key_stream::{
+    DetectMusicalKeyConfig, DetectMusicalKeyError, DetectMusicalKeyResult, KeyScoringWeights,
+    MusicalKey, MusicalKeyCandidate, MusicalKeySegment, MusicalKeyStreamAnalyzer,
 };
 #[cfg(feature = "process-voice-cue")]
 pub use process_voice_cue::{

@@ -2,23 +2,38 @@
 
 Enable the optional `detect-musical-key` Cargo feature. The detector accepts mono `f32` PCM and a sample rate from 8 kHz to 192 kHz. It does not decode audio files or call other algorithms in this crate.
 
+Use `MusicalKeyStreamAnalyzer` to process decoded chunks and finalize once per recording.
+
 ```rust
 use samplerlib::algorithms::{
-    detect_musical_key, DetectMusicalKeyConfig, DetectMusicalKeyError,
-    DetectMusicalKeyResult,
+    DetectMusicalKeyConfig, DetectMusicalKeyError, DetectMusicalKeyResult,
+    MusicalKeyStreamAnalyzer,
 };
 
-fn estimate(samples: &[f32], sample_rate: u32) -> Result<DetectMusicalKeyResult, DetectMusicalKeyError> {
+fn estimate_stream<'a>(
+    chunks: impl IntoIterator<Item = &'a [f32]>,
+    sample_rate: u32,
+) -> Result<DetectMusicalKeyResult, DetectMusicalKeyError> {
     let config = DetectMusicalKeyConfig::default();
-    detect_musical_key(samples, sample_rate, &config)
+    let mut analyzer = MusicalKeyStreamAnalyzer::new(sample_rate, &config)?;
+    for chunk in chunks {
+        analyzer.process_chunk(chunk)?;
+    }
+    analyzer.finalize()
 }
 ```
+
+The stream API accepts chunks of any size, including empty chunks. It keeps
+a rolling PCM window for FFT analysis and stores a compact spectrum for each
+frame for whole-recording tuning and key-change scoring. Memory use grows with
+recording duration. The analyzer needs at least one second of audio and rejects
+non-finite samples.
 
 The public key is one of twelve pitch classes. A relative minor and its relative major map to the same key family. Enharmonic spellings share one value; for example, D-flat is `MusicalKey::CSharp`. `key` and `confidence` are absent when evidence is insufficient. Confidence is a heuristic reliability score, not a calibrated probability. `candidates` are sorted by descending score and contain unique key families. Segment sample ranges are half-open and refer to the original input rate.
 
 ## Processing stages
 
-The implementation removes the global DC component, normalizes gain, rejects non-finite samples, and uses `rubato`'s windowed-sinc resampler only when the input rate exceeds the configured analysis rate. It does not upsample lower-rate input. Four planned real FFTs analyze frequency bands with Hann windows; their magnitudes are coherently normalized, interpolated onto a 36-bin-per-octave log-frequency axis, and cross-faded around band boundaries.
+The analyzer subtracts a running mean to remove DC, normalizes gain, and uses `rubato`'s windowed-sinc resampler only when the input rate exceeds the configured analysis rate. It does not upsample lower-rate input. Four planned real FFTs analyze frequency bands with Hann windows; their magnitudes are coherently normalized, interpolated onto a 36-bin-per-octave log-frequency axis, and cross-faded around band boundaries.
 
 Tuning is estimated from interpolated log-spectrum peaks and a circular cent histogram. A five-frame median HPSS mask is computed on the compact log-frequency spectra and mixed with the original spectrum to retain short harmonic events. The HPCP path uses bounded local spectral whitening, fractional pitch-bin assignment, and harmonic weighting. A private sparse harmonic dictionary estimates MIDI 24–96 note activations with warm-started projected coordinate descent. Its reconstruction residual controls how much NNLS chroma contributes relative to HPCP. Bass and treble chroma are accumulated separately.
 
@@ -37,13 +52,14 @@ F#<TAB>44100<TAB>audio/f-sharp-minor.f32le
 unknown<TAB>22050<TAB>audio/percussion.f32le
 ```
 
-Run the default evaluation with:
+The evaluator reads up to 4,096 samples at a time. Manifest timings include
+reading and converting the PCM data. Run the default evaluation with
 
 ```text
 cargo run --release --example musical_key_evaluation --features detect-musical-key -- tracks.tsv
 ```
 
-For a reproducible release-mode timing and allocation smoke check across all twelve families and their relative-minor progressions, run:
+For a reproducible release-mode timing and allocation smoke check across all twelve families and their relative-minor progressions, run
 
 ```text
 cargo run --release --example musical_key_evaluation --features detect-musical-key -- --synthetic
