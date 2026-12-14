@@ -21,8 +21,8 @@ The crate is currently `0.1.x`; its public API may change before `1.0`.
   adjustable brightness.
 - Native device selection and separate click, pad, guide, and track output
   routes; browser playback through CPAL's WebAudio backend.
-- Optional beat-grid offset detection, musical key detection, and spoken-cue
-  processing.
+- Optional streaming beat-grid offset and musical key detection, tempo
+  detection, and spoken-cue processing.
 
 ## Install
 
@@ -69,8 +69,11 @@ also needs a C++ compiler and libclang.
 | Feature | Enabled by default | Adds |
 | --- | :---: | --- |
 | `sampler` | Yes | Playback engine, audio devices, samples, tracks, cues, and pads |
-| `detect-beat-offset` | No | Beat-grid phase detection in `samplerlib::algorithms` |
-| `detect-musical-key` | No | Musical key detection for mono PCM |
+| `bin` | No | `samplerlib` command line for running audio algorithms on WAV and MP3 files |
+| `audio-reader` | Yes | `sample::AudioChunkReader` for bounded WAV and MP3 decoding |
+| `detect-beat-offset` | No | Beat-grid phase detection with `BeatOffsetStreamAnalyzer` |
+| `detect-bpm` | No | BPM and tempo-change detection in `samplerlib::algorithms` |
+| `detect-musical-key` | No | Key detection with `MusicalKeyStreamAnalyzer` |
 | `process-voice-cue` | No | Spoken-cue alignment and dynamics processing |
 | `wasm` | No | Sampler with CPAL's WebAudio backend for `wasm32-unknown-unknown` |
 
@@ -78,7 +81,27 @@ The algorithm features can be built without the sampler and its audio device
 dependencies:
 
 ```toml
-samplerlib = { version = "0.1.1", default-features = false, features = ["detect-beat-offset", "detect-musical-key", "process-voice-cue"] }
+samplerlib = { version = "0.1.1", default-features = false, features = ["detect-beat-offset", "detect-bpm", "detect-musical-key", "process-voice-cue"] }
+```
+
+Enable `audio-reader` to use `sample::AudioChunkReader::open` on WAV or MP3
+paths. It reports the sample rate and channel count, and `read_chunk()` returns
+interleaved `f32` samples in chunks of at most 4,096 frames. The `sampler` and
+`bin` features enable it automatically.
+
+Build the command line with `cargo build --no-default-features --features bin`.
+It provides `bpm`, `beat-offset`, `musical-key`, and `process-voice-cue`
+subcommands. Algorithm commands accept WAV or MP3 audio. Beat offset also needs
+the track tempo, and voice cue processing writes a processed WAV file. The
+detection commands decode audio in chunks; beat offset uses a temporary PCM
+file for its final refinement. Voice cue processing still uses the algorithm's
+buffer-based API:
+
+```sh
+cargo run --no-default-features --features bin -- bpm track.mp3
+cargo run --no-default-features --features bin -- beat-offset track.wav --bpm 120
+cargo run --no-default-features --features bin -- musical-key track.mp3
+cargo run --no-default-features --features bin -- process-voice-cue intro.mp3 --output intro-processed.wav
 ```
 
 ## Profile detection on an MP3
@@ -86,15 +109,16 @@ samplerlib = { version = "0.1.1", default-features = false, features = ["detect-
 With `resources/example_key_F_sharp_bpm_78.mp3` in your checkout, run:
 
 ```sh
-cargo run --release --example mp3_detection_profile --features detect-musical-key,detect-beat-offset
+cargo run --release --example mp3_detection_profile --features detect-musical-key,detect-beat-offset,detect-bpm
 ```
 
 Pass `-- path/to/track.mp3 120` to use another file and supply its tempo in BPM.
-The example decodes and mixes the audio to mono before timing each detector.
-It reports the key family, beat offset in samples and milliseconds, wall time,
-and peak live Rust heap use for each detector. On macOS and Linux it also reports
-process CPU time for each detector and peak resident memory for the whole run,
-including decoding.
+The example measures streaming beat offset, BPM, and streaming musical key
+separately, then runs all three in one process. Each row includes MP3 decoding
+and reports wall time, process CPU time, peak Rust heap, and peak resident memory.
+The two streaming analyzers consume chunks of mono PCM. Beat offset uses a
+temporary WAV for final refinement, and key detection retains per-frame spectra.
+BPM detection still uses a full mono PCM buffer.
 
 ## Documentation
 
@@ -110,6 +134,8 @@ including decoding.
   resource limits.
 - [Beat offset benchmarks](docs/beat_offset_benchmarks.md): synthetic
   accuracy and performance results for the detector.
+- [Audio algorithm CLI benchmarks](docs/algorithm_cli_benchmarks.md): release
+  timings for BPM, beat offset, and musical key on the bundled MP3.
 - [Contributing](CONTRIBUTING.md): development setup and project checks.
 - [Changelog](CHANGELOG.md)
 - [Security policy](SECURITY.md)
