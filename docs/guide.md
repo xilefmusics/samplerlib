@@ -449,6 +449,54 @@ loops. Calling it again during the same section replaces the previous target.
 Successful jumps and skipped destinations are reported as `SectionJumped` and
 `SectionJumpSkipped` events.
 
+## Play a section guide without a backing track
+
+Load cue audio and a guide arrangement independently. A guide arrangement names
+the sections and gives each section a bar count; its timing follows the current
+sampler BPM and meter. Selecting a guide does not select or require a track.
+
+```rust,ignore
+use samplerlib::sampler::{CueConfig, GuideConfig, GuideSection, PlaybackError, Sampler};
+
+fn main() -> Result<(), PlaybackError> {
+    let sampler = Sampler::new()?;
+    sampler.load_cues([
+        CueConfig {
+            id: "verse".into(),
+            path: "audio/verse.wav".into(),
+        },
+        CueConfig {
+            id: "chorus".into(),
+            path: "audio/chorus.wav".into(),
+        },
+    ])?;
+    let guide = sampler.register_guide(GuideConfig {
+        id: "song".into(),
+        sections: vec![
+            GuideSection {
+                name: "Verse 1".into(),
+                bars: 8,
+            },
+            GuideSection {
+                name: "Chorus".into(),
+                bars: 16,
+            },
+        ],
+    })?;
+    let controller = sampler.get_controller();
+    controller.set_bpm(66.0)?;
+    controller.set_guide(Some(guide))?;
+    controller.start()?;
+    sampler.wait_for_stop()?;
+    Ok(())
+}
+```
+
+Section names are matched to cue IDs using the same normalized name matching as
+track sections. `set_guide(None)` clears the selected arrangement at the next
+downbeat. `start_guide()` and `stop_guide()` control whether spoken guide audio
+is audible; they do not select or stop the arrangement.
+
 ## Play tonic pads
 
 This example loads a user-provided pad preset, starts it at its root, and
