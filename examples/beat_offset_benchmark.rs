@@ -1,4 +1,6 @@
-use samplerlib::algorithms::{detect_beat_offset, DetectBeatOffsetConfig};
+use samplerlib::algorithms::{
+    BeatOffsetStreamAnalyzer, DetectBeatOffsetConfig, DetectBeatOffsetError, DetectBeatOffsetResult,
+};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -60,27 +62,34 @@ fn add_snare(samples: &mut [f32], position: usize, amplitude: f32, sample_rate: 
     }
 }
 
+fn analyze_stream(
+    mut samples: &[f32],
+    sample_rate: u32,
+    bpm: f64,
+    config: &DetectBeatOffsetConfig,
+) -> Result<DetectBeatOffsetResult, DetectBeatOffsetError> {
+    let mut analyzer = BeatOffsetStreamAnalyzer::new(sample_rate, bpm, config)?;
+    for chunk in samples.chunks(4_096) {
+        analyzer.process_chunk(chunk)?;
+    }
+    analyzer.finalize(&mut samples)
+}
+
 fn report_case(name: &str, sample_rate: u32, period: f64, expected: usize, samples: &[f32]) {
     let beat_per_minute = f64::from(sample_rate) * 60.0 / period;
-    let result = detect_beat_offset(
+    let result = analyze_stream(
         samples,
         sample_rate,
         beat_per_minute,
         &DetectBeatOffsetConfig::default(),
     );
-    if let Ok(result) = result.and_then(|result| {
-        result
-            .offset
-            .map(|offset| {
-                (
-                    offset,
-                    result.confidence.unwrap_or_default(),
-                    result.alternative_offset,
-                )
-            })
-            .ok_or(samplerlib::algorithms::DetectBeatOffsetError::BeatOffsetNotFound)
-    }) {
-        let (offset, confidence, alternative_offset) = result;
+    if let Ok(DetectBeatOffsetResult {
+        offset: Some(offset),
+        confidence: Some(confidence),
+        alternative_offset,
+        ..
+    }) = result
+    {
         let difference = (offset as f64 - expected as f64).abs();
         let error = difference.min(period - difference);
         println!(
@@ -96,7 +105,7 @@ fn report_case(name: &str, sample_rate: u32, period: f64, expected: usize, sampl
 }
 
 fn main() {
-    println!("Synthetic offset accuracy");
+    println!("Streaming beat offset accuracy");
     for sample_rate in [44_100, 48_000, 96_000] {
         for bpm in [60.0, 67.0, 73.0, 90.0, 120.0, 127.0, 150.0, 180.0] {
             let period = f64::from(sample_rate) * 60.0 / bpm;
@@ -144,7 +153,7 @@ fn main() {
         let position = (subdivision as f64 * period * 0.5 + offset as f64).round() as usize;
         add_click(&mut ambiguous, position, 0.5, sample_rate);
     }
-    let ambiguous_result = detect_beat_offset(
+    let ambiguous_result = analyze_stream(
         &ambiguous,
         sample_rate,
         120.0,
@@ -164,7 +173,7 @@ fn main() {
         }
     }
     let start = Instant::now();
-    let result = detect_beat_offset(
+    let result = analyze_stream(
         black_box(&samples),
         sample_rate,
         120.0,
@@ -191,7 +200,6 @@ fn run_performance_matrix() {
             benchmark_case(sample_rate, duration_seconds, 5.0, true, 120.1);
         }
     }
-    benchmark_four_minute_baseline_case();
 }
 
 fn benchmark_case(
@@ -223,7 +231,7 @@ fn benchmark_case(
     let mut result = None;
     for _ in 0..3 {
         let start = Instant::now();
-        result = Some(detect_beat_offset(
+        result = Some(analyze_stream(
             black_box(&samples),
             sample_rate,
             supplied_bpm,
@@ -249,9 +257,9 @@ fn benchmark_case(
         let estimated_last = estimated_offset + (beats.saturating_sub(1)) as f64 * estimated_period;
         let end_error_ms = (estimated_last - actual_last).abs() * 1_000.0 / f64::from(sample_rate);
         let offset_error =
-            offset_error_ms.map_or_else(|| "n/a".to_owned(), |error| format!("{error:.3}"));
+            offset_error_ms.map_or_else(|| "n/a".to_owned(), |error| format!("{error:.3}ms"));
         println!(
-            "rate={sample_rate:6} duration={duration_seconds:4}s hop={hop_ms:3.0}ms refine={refine_tempo:5} elapsed={:8.3}ms rtf={:.6} offset_error={offset_error}ms end_error={end_error_ms:8.3}ms estimated_bpm={:?}",
+            "rate={sample_rate:6} duration={duration_seconds:4}s hop={hop_ms:3.0}ms refine={refine_tempo:5} elapsed={:8.3}ms rtf={:.6} offset_error={offset_error} end_error={end_error_ms:8.3}ms estimated_bpm={:?}",
             elapsed * 1_000.0,
             elapsed / duration,
             result.estimated_bpm
@@ -263,30 +271,4 @@ fn benchmark_case(
             elapsed / duration
         );
     }
-}
-
-fn benchmark_four_minute_baseline_case() {
-    let sample_rate = 48_000;
-    let period = 24_000.0_f64;
-    let offset = 4_320_usize;
-    let mut samples = vec![0.0_f32; sample_rate as usize * 240];
-    for beat in 0..480 {
-        let position = (beat as f64 * period + offset as f64).round() as usize;
-        if position < samples.len() {
-            samples[position] = 1.0;
-        }
-    }
-    let start = Instant::now();
-    let result = detect_beat_offset(
-        black_box(&samples),
-        sample_rate,
-        120.0,
-        &DetectBeatOffsetConfig::default(),
-    );
-    let elapsed = start.elapsed().as_secs_f64();
-    println!(
-        "baseline comparison rate={sample_rate} duration=240s hop=5ms elapsed={:.3}ms rtf={:.6} result={result:?}",
-        elapsed * 1_000.0,
-        elapsed / 240.0
-    );
 }
