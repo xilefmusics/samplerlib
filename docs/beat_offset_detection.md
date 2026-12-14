@@ -5,23 +5,69 @@ feature. Enable it in your dependency or build with
 `--no-default-features --features detect-beat-offset` to use the algorithm
 without the sampler.
 
-`detect_beat_offset` estimates the phase of a constant beat grid in mono `f32` audio. The offset is measured in samples from the start of the supplied audio and wraps within the period implied by the supplied BPM. It identifies beat phase; it does not identify a bar downbeat.
+Use `BeatOffsetStreamAnalyzer` to estimate the phase of a constant beat grid in
+mono `f32` audio. The offset counts samples from the start of the stream and
+wraps within one beat at the supplied BPM. It identifies beat phase without
+determining the first beat of a bar. Results are available at the end of the stream.
 
 ```rust
-use samplerlib::algorithms::{detect_beat_offset, DetectBeatOffsetConfig};
+use samplerlib::algorithms::{
+    BeatOffsetStreamAnalyzer, DetectBeatOffsetConfig, DetectBeatOffsetError,
+    DetectBeatOffsetResult, PcmSampleSource,
+};
 
-let config = DetectBeatOffsetConfig::default();
-let result = detect_beat_offset(&audio, 48_000, 120.0, &config)?;
-let offset = result.offset.ok_or(samplerlib::algorithms::DetectBeatOffsetError::BeatOffsetNotFound)?;
-let confidence = result.confidence.unwrap_or_default();
-println!("offset={offset} samples, confidence={confidence:.2}");
-# Ok::<(), samplerlib::algorithms::DetectBeatOffsetError>(())
+fn estimate<'a>(
+    chunks: impl IntoIterator<Item = &'a [f32]>,
+    source: &mut impl PcmSampleSource,
+    sample_rate: u32,
+    bpm: f64,
+) -> Result<DetectBeatOffsetResult, DetectBeatOffsetError> {
+    let config = DetectBeatOffsetConfig::default();
+    let mut analyzer = BeatOffsetStreamAnalyzer::new(sample_rate, bpm, &config)?;
+    for chunk in chunks {
+        analyzer.process_chunk(chunk)?;
+    }
+    analyzer.finalize(source)
+}
 ```
 
-The supported sample rate range is 8,000–192,000 Hz and the supported tempo range is 20–300 BPM. Short, silent, stationary, or otherwise insufficiently rhythmic input returns `BeatOffsetNotFound`. Non-finite audio samples are treated as zero. Confidence is a bounded heuristic score, not a calibrated probability. `alternative_offset` is present when another distinct phase has meaningful support.
+The analyzer supports 8,000–192,000 Hz and 20–300 BPM. It treats non-finite
+samples as zero. Short, silent, stationary, or insufficiently rhythmic input
+can return `BeatOffsetNotFound`. Confidence is a heuristic score.
+`alternative_offset` indicates another phase with meaningful support.
 
-The default analysis uses a 5 ms spectral hop and retains the original audio samples for transient refinement. `DetectBeatOffsetConfig` allows the hop to be set between 1 and 20 ms. Smaller hops increase analysis time; the synthetic hop sweep found the same exact offset at 2, 4, and 5 ms.
+The default spectral hop is 5 ms. Set `DetectBeatOffsetConfig::fft_hop_ms`
+between 1 and 20 ms. Smaller hops increase analysis time.
 
-Tempo refinement is opt-in. `maximum_tempo_deviation_bpm` defaults to 0.5 BPM and accepts values from 0 to 5 BPM. The returned result's `offset`, `confidence`, `alternative_offset`, and `phase_consistency` are optional and, when present, stay tied to the supplied BPM. When sufficient long-term evidence supports a correction within the configured bound, `estimated_bpm`, `estimated_offset`, and `tempo_deviation_bpm` describe the separate refined grid; the deviation is estimated BPM minus supplied BPM. The result can contain a refined grid even when the supplied BPM is too inaccurate to produce a reliable primary estimate. Refinement requires at least one minute of audio, at least 24 detected onsets, and at least 30 seconds of event coverage. It is not a tempo map and does not model deliberate tempo changes.
+## Finalizing the stream
 
-For compound meters such as 6/8, supply the BPM for the intended pulse, such as the dotted quarter note. Equal subdivisions can make the beat phase ambiguous; in that case, use `alternative_offset` and confidence to decide whether the phase is sufficiently clear for synchronization.
+For sample-level refinement, `finalize` rereads short windows around likely
+beats through `PcmSampleSource::read_samples(offset, destination)`. Offsets are
+in mono samples. The source must provide the same samples in the same order as
+the chunks. Partial reads are supported. I/O errors and unexpected EOF are
+reported to the caller.
+
+A borrowed `&[f32]` implements `PcmSampleSource`. For a slice bound as
+`let mut audio: &[f32] = &samples;`, call
+`estimate(audio.chunks(4_096), &mut audio, 48_000, 120.0)`.
+For a non-seekable decoder, write each chunk to a temporary PCM file for
+refinement as shown in [the MP3 profile](../examples/mp3_detection_profile.rs).
+To skip rereading the PCM, call `analyzer.finalize_without_pcm_refinement()`
+instead. This uses only the stored features and can reduce timing precision.
+
+FFT windows are centered on their sample positions, so ingestion waits for enough future samples before processing each frame. At end of input, finalization zero-pads only beyond the actual end of the signal. Global band normalization, onset extraction, and candidate scoring also happen at finalization because they depend on statistics over the complete recording.
+
+The analyzer does not keep the complete decoded PCM signal. Its PCM working storage is bounded by the FFT window and the maximum refinement window, or `O(FFT window size + refinement window size)`. Compact spectral frames, bass energy buckets, and onset events grow with recording duration. This reduces PCM storage from `O(number of samples)` to a fixed working buffer while retaining feature memory of `O(number of frames + number of bass buckets + number of onsets)`.
+
+Tempo refinement is opt-in. Set `refine_tempo` to `true` and choose a
+`maximum_tempo_deviation_bpm` between 0 and 5 BPM. The default bound is 0.5 BPM.
+The optional `offset`, `confidence`, `alternative_offset`, and `phase_consistency`
+describe the supplied BPM. When a different constant tempo improves alignment
+and has enough support across the recording, `estimated_bpm`, `estimated_offset`,
+and `tempo_deviation_bpm` describe the refined grid. The deviation equals the
+estimated BPM minus the supplied BPM. A refined grid can be available even when
+the supplied BPM yields no reliable primary estimate.
+
+For compound meters such as 6/8, supply the BPM for the intended pulse, such as
+the dotted quarter note. Equal subdivisions can make the beat phase ambiguous.
+Check `alternative_offset` and confidence before using the phase for synchronization.
