@@ -1,13 +1,16 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use samplerlib::algorithms::{
-    detect_musical_key, DetectMusicalKeyConfig, KeyScoringWeights, MusicalKey,
+    DetectMusicalKeyConfig, KeyScoringWeights, MusicalKey, MusicalKeyStreamAnalyzer,
 };
 
 #[path = "support/tracking_allocator.rs"]
 mod tracking_allocator;
+
+const CHUNK_SAMPLES: usize = 4_096;
 
 const ALL_KEYS: [MusicalKey; 12] = [
     MusicalKey::C,
@@ -153,22 +156,30 @@ fn evaluate(
 ) -> Result<Metrics, Box<dyn std::error::Error>> {
     let mut metrics = Metrics::default();
     for recording in recordings {
-        let bytes = fs::read(&recording.path)?;
-        if bytes.len() % 4 != 0 {
+        let mut file = fs::File::open(&recording.path)?;
+        let length = file.metadata()?.len();
+        if !length.is_multiple_of(4) {
             return Err(format!(
                 "{} is not a little-endian f32 PCM file",
                 recording.path.display()
             )
             .into());
         }
-        let samples = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|chunk| f32::from_le_bytes(*chunk))
-            .collect::<Vec<_>>();
+        let mut bytes = [0; CHUNK_SAMPLES * 4];
+        let mut samples = [0.0; CHUNK_SAMPLES];
         let start = Instant::now();
-        let result = detect_musical_key(&samples, recording.sample_rate, &config)?;
+        let mut analyzer = MusicalKeyStreamAnalyzer::new(recording.sample_rate, &config)?;
+        let mut remaining = length / 4;
+        while remaining > 0 {
+            let count = remaining.min(CHUNK_SAMPLES as u64) as usize;
+            file.read_exact(&mut bytes[..count * 4])?;
+            for (sample, word) in samples[..count].iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *sample = f32::from_le_bytes(*word);
+            }
+            analyzer.process_chunk(&samples[..count])?;
+            remaining -= count as u64;
+        }
+        let result = analyzer.finalize()?;
         metrics.elapsed += start.elapsed();
         metrics.count += 1;
         match recording.label {
@@ -206,7 +217,11 @@ fn evaluate_synthetic(
         for minor in [false, true] {
             let samples = synthetic_progression(key, minor, 22_050, 8);
             let start = Instant::now();
-            let result = detect_musical_key(&samples, 22_050, &config)?;
+            let mut analyzer = MusicalKeyStreamAnalyzer::new(22_050, &config)?;
+            for chunk in samples.chunks(CHUNK_SAMPLES) {
+                analyzer.process_chunk(chunk)?;
+            }
+            let result = analyzer.finalize()?;
             metrics.elapsed += start.elapsed();
             metrics.count += 1;
             metrics.exact += usize::from(result.key == Some(expected));
