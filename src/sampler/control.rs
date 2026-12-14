@@ -2,7 +2,7 @@ use super::rt_queue::RtQueue;
 use super::scheduled::{PlaybackEvents, TrackStart};
 use super::status::AtomicSnapshot;
 use super::{
-    CueId, Meter, MixerChannel, MixerStatus, Mode, MusicalKey, NextBarChange, PadId,
+    CueId, GuideId, Meter, MixerChannel, MixerStatus, Mode, MusicalKey, NextBarChange, PadId,
     PadPlaybackStatus, PlaybackStatus, SamplerEvent, TonicPadMessage, TrackId, TrackPlaybackStatus,
     TrackSelection,
 };
@@ -18,6 +18,7 @@ const NO_PENDING_VALUE: u8 = u8::MAX;
 const PAD_COMMAND_CAPACITY: usize = 128;
 const INITIAL_TRACK_CLOSED: u64 = u64::MAX;
 const TOGGLE_TRACK: u64 = 1 << 63;
+const GUIDE_SELECTION_CLEAR: u64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SamplerMessage {
@@ -41,6 +42,7 @@ pub enum SamplerMessage {
     TonicPad(TonicPadMessage),
     SetTrack(Option<TrackId>),
     SetTrackNextBar(Option<TrackId>),
+    SetGuide(Option<GuideId>),
     PlayTrackWithKeyAndBpm {
         track: TrackId,
         key: MusicalKey,
@@ -311,6 +313,10 @@ impl SamplerController {
         Ok(self.controls()?.track_count())
     }
 
+    pub fn guide_count(&self) -> io::Result<usize> {
+        Ok(self.controls()?.guide_count())
+    }
+
     pub fn section_loop_pending(&self) -> io::Result<Option<bool>> {
         Ok(self.controls()?.section_loop_pending())
     }
@@ -472,6 +478,10 @@ impl SamplerController {
         self.apply(SamplerMessage::SetTrack(track))
     }
 
+    pub fn set_guide(&self, guide: Option<GuideId>) -> io::Result<()> {
+        self.apply(SamplerMessage::SetGuide(guide))
+    }
+
     pub fn play_track(&self, track: TrackId) -> io::Result<()> {
         self.set_track(Some(track))?;
         self.start()
@@ -573,10 +583,12 @@ pub struct Controls {
     audio: Option<AudioControls>,
     pads: Option<PadControls>,
     track_count: AtomicUsize,
+    guide_count: AtomicUsize,
     track_status: AtomicSnapshot<6>,
     key: AtomicU8,
     initial_track: AtomicU64,
     next_track: AtomicU64,
+    next_guide: AtomicU64,
     track_start: RtQueue<1, 6>,
     section_loop: AtomicU8,
     next_section_jump: AtomicUsize,
@@ -592,6 +604,7 @@ impl Controls {
         audio: Option<AudioControls>,
         pads: Option<PadControls>,
         track_count: usize,
+        guide_count: usize,
         stop: Sender<()>,
         events: Option<Arc<PlaybackEvents>>,
     ) -> Self {
@@ -604,10 +617,12 @@ impl Controls {
             audio,
             pads,
             track_count: AtomicUsize::new(track_count),
+            guide_count: AtomicUsize::new(guide_count),
             track_status: AtomicSnapshot::new(),
             key: AtomicU8::new(NO_PENDING_VALUE),
             initial_track: AtomicU64::new(0),
             next_track: AtomicU64::new(0),
+            next_guide: AtomicU64::new(0),
             track_start: RtQueue::new(),
             section_loop: AtomicU8::new(NO_PENDING_VALUE),
             next_section_jump: AtomicUsize::new(0),
@@ -713,19 +728,19 @@ impl Controls {
             }
             SamplerMessage::TonicPad(message) => self.pads()?.send(message)?,
             SamplerMessage::SetSectionLoop(enabled) => {
-                self.require_track_bank()?;
+                self.require_section_bank()?;
                 self.section_loop
                     .store(u8::from(enabled), Ordering::Relaxed);
             }
             SamplerMessage::JumpToSectionNextBar(index) => {
-                self.require_track_bank()?;
+                self.require_section_bank()?;
                 let pending = index.checked_add(1).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "section index is too large")
                 })?;
                 self.next_section_jump.store(pending, Ordering::Relaxed);
             }
             SamplerMessage::JumpNext(index) => {
-                self.require_track_bank()?;
+                self.require_section_bank()?;
                 let pending = index.checked_add(1).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "section index is too large")
                 })?;
@@ -740,6 +755,13 @@ impl Controls {
                     return Ok(());
                 }
                 self.next_track.store(selection, Ordering::Relaxed);
+            }
+            SamplerMessage::SetGuide(guide) => {
+                self.validate_guide_selection(guide)?;
+                self.next_guide.store(
+                    guide.map_or(GUIDE_SELECTION_CLEAR, |id| u64::from(id.0) + 2),
+                    Ordering::Relaxed,
+                );
             }
             SamplerMessage::PlayTrackWithKeyAndBpm {
                 track,
@@ -799,7 +821,7 @@ impl Controls {
             self.validate_track_selection(selection.track())?;
         }
         if change.section.is_some() {
-            self.require_track_bank()?;
+            self.require_section_bank()?;
         }
         let _producer = self
             .next_bar_producers
@@ -1002,6 +1024,28 @@ impl Controls {
         Ok(())
     }
 
+    fn require_section_bank(&self) -> io::Result<()> {
+        if self.track_count.load(Ordering::Acquire) == 0
+            && self.guide_count.load(Ordering::Acquire) == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no track or guide bank configured",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_guide_selection(&self, guide: Option<GuideId>) -> io::Result<()> {
+        if guide.is_some_and(|id| id.0 as usize >= self.guide_count.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unknown guide ID",
+            ));
+        }
+        Ok(())
+    }
+
     fn validate_track_selection(&self, track: Option<TrackId>) -> io::Result<()> {
         self.require_track_bank()?;
         if track.is_some_and(|id| id.0 as usize >= self.track_count.load(Ordering::Acquire)) {
@@ -1015,6 +1059,22 @@ impl Controls {
 
     pub fn set_track_count(&self, count: usize) {
         self.track_count.store(count, Ordering::Release);
+    }
+
+    pub fn set_guide_count(&self, count: usize) {
+        self.guide_count.store(count, Ordering::Release);
+    }
+
+    pub fn guide_count(&self) -> usize {
+        self.guide_count.load(Ordering::Acquire)
+    }
+
+    pub fn pending_guide_selection(&self) -> Option<Option<GuideId>> {
+        decode_guide_selection(self.next_guide.load(Ordering::Relaxed))
+    }
+
+    pub fn take_guide_selection(&self) -> Option<Option<GuideId>> {
+        decode_guide_selection(self.next_guide.swap(0, Ordering::Relaxed))
     }
 
     pub fn take_section_loop(&self) -> Option<bool> {
@@ -1086,6 +1146,14 @@ fn decode_track_selection(value: u64) -> Option<TrackSelection> {
         0 => None,
         1 => Some(TrackSelection::Clear),
         value => Some(TrackSelection::Select(TrackId((value - 2) as u32))),
+    }
+}
+
+fn decode_guide_selection(value: u64) -> Option<Option<GuideId>> {
+    match value {
+        0 => None,
+        GUIDE_SELECTION_CLEAR => Some(None),
+        value => Some(Some(GuideId((value - 2) as u32))),
     }
 }
 

@@ -535,6 +535,7 @@ mod tests {
             Some(audio),
             Some(PadControls::new(1)),
             tracks.as_ref().map_or(0, TrackBank::len),
+            0,
             stop,
             None,
         ));
@@ -559,7 +560,7 @@ mod tests {
             guide_count_four: Sample::from_samples(Vec::new()).unwrap(),
             ..SamplePack::default()
         };
-        let renderer = Renderer::new(&pack, max, tracks, None).unwrap();
+        let renderer = Renderer::new(&pack, max, tracks, None, None).unwrap();
         let tone = (0..64)
             .flat_map(|frame| {
                 let phase = std::f32::consts::TAU * 160.0 * frame as f32 / max as f32;

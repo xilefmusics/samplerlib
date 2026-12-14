@@ -1,6 +1,8 @@
 use super::control::{
     click_interval, shortest_click_interval, AudioControls, CountIn, PendingCountIn,
 };
+use super::cue::CueMatcher;
+use super::guide::{GuideBank, GuideBankAddition, GuideId, GuidePlayer};
 use super::pad_worker::TrackUpdate;
 use super::track::TrackBankAddition;
 use super::track::TrackPlayer;
@@ -20,6 +22,7 @@ const HISTORY_BLOCKS: usize = 64;
 pub enum RendererUpdate {
     SetSamplePack(SamplePack, SyncSender<io::Result<()>>),
     AddCues(CueBank, SyncSender<io::Result<usize>>),
+    AddGuides(Box<GuideBankAddition>, SyncSender<io::Result<Vec<GuideId>>>),
 }
 
 pub type RendererLoader = Sender<RendererUpdate>;
@@ -174,6 +177,8 @@ pub struct Renderer {
     frames_until_click: f64,
     voices: Vec<Voice>,
     track: Option<TrackPlayer>,
+    guide: GuidePlayer,
+    cue_matcher: Option<CueMatcher>,
     track_updates: Option<Receiver<TrackUpdate>>,
     renderer_updates: Option<Receiver<RendererUpdate>>,
 }
@@ -209,6 +214,7 @@ impl Renderer {
         pack: &SamplePack,
         sample_rate: u32,
         track_bank: Option<TrackBank>,
+        guide_bank: Option<GuideBank>,
         cue_bank: Option<&CueBank>,
     ) -> io::Result<Self> {
         let builtins: [Vec<[f32; 2]>; BUILTIN_SAMPLE_COUNT] = [
@@ -262,6 +268,8 @@ impl Renderer {
                 || TrackPlayer::empty(sample_rate),
                 |bank| TrackPlayer::new(bank, sample_rate, cue_matcher.as_ref()),
             )),
+            guide: GuidePlayer::new(guide_bank, cue_matcher.as_ref()),
+            cue_matcher,
             track_updates: None,
             renderer_updates: None,
         })
@@ -290,10 +298,10 @@ impl Renderer {
             }
             let _ = response.send(result);
         }
-        self.apply_renderer_updates();
+        self.apply_renderer_updates(controls);
     }
 
-    pub fn apply_renderer_updates(&mut self) {
+    pub fn apply_renderer_updates(&mut self, controls: &Controls) {
         loop {
             let update = match self.renderer_updates.as_ref() {
                 Some(updates) => updates.try_recv().ok(),
@@ -307,7 +315,15 @@ impl Renderer {
                     let _ = response.send(self.set_sample_pack(&pack));
                 }
                 RendererUpdate::AddCues(bank, response) => {
-                    let _ = response.send(self.append_cues(&bank));
+                    let result = self.append_cues(&bank);
+                    let _ = response.send(result);
+                }
+                RendererUpdate::AddGuides(addition, response) => {
+                    let result = self.append_guides(addition);
+                    if result.is_ok() {
+                        controls.set_guide_count(self.guide_count());
+                    }
+                    let _ = response.send(result);
                 }
             }
         }
@@ -351,6 +367,7 @@ impl Renderer {
 
     fn append_cues(&mut self, bank: &CueBank) -> io::Result<usize> {
         let offset = self.cues.len();
+        let addition_matcher = bank.matcher().offset(offset)?;
         offset
             .checked_add(bank.len())
             .filter(|&count| count > 0 && u32::try_from(count - 1).is_ok())
@@ -384,7 +401,21 @@ impl Renderer {
                 .map_err(io::Error::other)?;
         }
         self.cues.append(&mut cues);
+        if let Some(existing) = self.cue_matcher.as_mut() {
+            existing.append(addition_matcher);
+        } else {
+            self.cue_matcher = Some(addition_matcher);
+        }
+        self.guide.refresh_cues(self.cue_matcher.as_ref());
         Ok(offset)
+    }
+
+    pub fn append_guides(&mut self, addition: Box<GuideBankAddition>) -> io::Result<Vec<GuideId>> {
+        self.guide.append(addition)
+    }
+
+    pub fn guide_count(&self) -> usize {
+        self.guide.len()
     }
 
     pub fn append_tracks(
@@ -510,6 +541,8 @@ impl Renderer {
         let mut meter = audio.meter();
         let mut mode = audio.mode();
         let mut bpm = controls.bpm();
+        self.guide.select(controls.take_guide_selection());
+        let guide_active = self.guide.is_active();
         let (mut selection, toggle_track) = controls.take_track_selection(self.started);
         if toggle_track {
             if let Some(track) = &self.track {
@@ -535,11 +568,18 @@ impl Renderer {
             let destination = change
                 .section
                 .map(|jump| {
+                    if guide_active {
+                        return self
+                            .guide
+                            .section_exists(jump.index)
+                            .then_some((jump, None))
+                            .ok_or(SectionJumpError::UnknownSection);
+                    }
                     self.track
                         .as_ref()
                         .ok_or(SectionJumpError::NoTrack)?
                         .section_frame(changed_selection, jump.index, changed_meter)
-                        .map(|frame| (jump, frame))
+                        .map(|frame| (jump, Some(frame)))
                 })
                 .transpose();
             match destination {
@@ -586,7 +626,11 @@ impl Renderer {
             } else {
                 track.set_bpm(bpm);
             }
-            if let Some((jump, frame)) = planned_jump {
+            if guide_active {
+                track.count_in_at_downbeat(None, meter);
+                return None;
+            }
+            if let Some((jump, Some(frame))) = planned_jump {
                 if let Some(index) = section_jump {
                     controls.emit(SamplerEvent::SectionJumpSkipped {
                         index,
@@ -624,8 +668,49 @@ impl Renderer {
             }
             count_in
         });
+        let guide_count_in = if guide_active {
+            if let Some((jump, None)) = planned_jump {
+                let count_in = self.guide.jump_to_section(jump.index, jump.looping).ok();
+                if let Some(index) = jump_next {
+                    self.guide.schedule_jump_next(index);
+                }
+                count_in
+            } else if let Some(index) = section_jump {
+                match self
+                    .guide
+                    .jump_to_section(index, section_loop.unwrap_or(false))
+                {
+                    Ok(count_in) => {
+                        if let Some(jump_next) = jump_next {
+                            self.guide.schedule_jump_next(jump_next);
+                        }
+                        controls.emit(SamplerEvent::SectionJumped { index });
+                        Some(count_in)
+                    }
+                    Err(reason) => {
+                        controls.emit(SamplerEvent::SectionJumpSkipped { index, reason });
+                        None
+                    }
+                }
+            } else {
+                if let Some(index) = jump_next {
+                    self.guide.schedule_jump_next(index);
+                }
+                let (count_in, event) = self.guide.count_in_at_downbeat(section_loop);
+                if let Some(event) = event {
+                    controls.emit(event);
+                }
+                count_in
+            }
+        } else {
+            None
+        };
         self.count_in = manual_count_in
-            .or(track_count_in)
+            .or(if guide_active {
+                guide_count_in
+            } else {
+                track_count_in
+            })
             .map(|count_in| (meter, count_in));
         if let Some(id) = applied_id {
             controls.emit(SamplerEvent::NextBarApplied { id });
@@ -704,14 +789,23 @@ impl Renderer {
         let cue = match audio.pending_count_in() {
             Some(PendingCountIn::Section(cue)) => Some(cue),
             Some(PendingCountIn::Plain) => None,
-            None => self
-                .track
-                .as_ref()
-                .and_then(|track| track.next_count_in(controls.section_loop_pending()))
-                .and_then(|count_in| match count_in {
+            None => {
+                let pending_guide = controls.pending_guide_selection();
+                let guide_selected = pending_guide
+                    .map_or_else(|| self.guide.is_active(), |selection| selection.is_some());
+                let count_in = if guide_selected {
+                    self.guide
+                        .next_count_in_for(pending_guide, controls.section_loop_pending())
+                } else {
+                    self.track
+                        .as_ref()
+                        .and_then(|track| track.next_count_in(controls.section_loop_pending()))
+                };
+                count_in.and_then(|count_in| match count_in {
                     CountIn::Section(cue) => Some(cue),
                     CountIn::Plain => None,
-                }),
+                })
+            }
         };
         let Some(cue) = cue else {
             if let Some(early) = self.early_cue.take() {

@@ -1,6 +1,7 @@
 mod control;
 mod cue;
 mod devices;
+mod guide;
 mod pad_worker;
 mod renderer;
 mod rt_queue;
@@ -16,6 +17,7 @@ pub use control::{
 };
 pub use cue::{CueBank, CueConfig, CueId};
 pub use devices::AudioDevice;
+pub use guide::{GuideBank, GuideConfig, GuideId, GuideSection};
 pub use scheduled::{
     NextBarChange, SamplerEvent, SamplerEventReceiver, SectionJump, SectionJumpError,
     TrackSelection,
@@ -123,6 +125,7 @@ pub struct Sampler {
 #[derive(Default)]
 struct SamplerRegistries {
     tracks: Vec<TrackConfig>,
+    guides: Vec<GuideConfig>,
     cues: Vec<CueConfig>,
     pads: Vec<PadConfig>,
 }
@@ -163,6 +166,7 @@ impl Sampler {
             pad_bank: Some(PadSampleBank::empty()),
             pad_eq: TonicPadEqConfig::default(),
             track_bank: None,
+            guide_bank: None,
             cue_bank: None,
             message_queue: None,
             events: true,
@@ -199,6 +203,7 @@ impl Sampler {
             pad_bank: Some(PadSampleBank::empty()),
             pad_eq: TonicPadEqConfig::default(),
             track_bank: None,
+            guide_bank: None,
             cue_bank: None,
             message_queue: None,
             events: true,
@@ -284,6 +289,15 @@ impl Sampler {
             .lock()
             .map_err(|_| io::Error::other("sampler registry poisoned"))?
             .tracks
+            .clone())
+    }
+
+    pub fn list_guides(&self) -> io::Result<Vec<GuideConfig>> {
+        Ok(self
+            .registries
+            .lock()
+            .map_err(|_| io::Error::other("sampler registry poisoned"))?
+            .guides
             .clone())
     }
 
@@ -438,6 +452,55 @@ impl Sampler {
         Ok(ids)
     }
 
+    pub fn load_guides(
+        &self,
+        configs: impl IntoIterator<Item = GuideConfig>,
+    ) -> io::Result<Vec<GuideId>> {
+        self.load_guide_bank(GuideBank::load(configs)?)
+    }
+
+    pub fn register_guide(&self, config: GuideConfig) -> io::Result<GuideId> {
+        self.load_guides([config])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::other("registered guide was not added"))
+    }
+
+    pub fn load_guide_bank(&self, bank: GuideBank) -> io::Result<Vec<GuideId>> {
+        if self.controls.is_stopped() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "sampler has stopped",
+            ));
+        }
+        let loader = self.renderer_loader.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "runtime guide loading requires an audio writer",
+            )
+        })?;
+        let configs: Vec<_> = bank.configs().cloned().collect();
+        let mut registries = self
+            .registries
+            .lock()
+            .map_err(|_| io::Error::other("sampler registry poisoned"))?;
+        let cue_matcher = self
+            .cue_matcher
+            .lock()
+            .map_err(|_| io::Error::other("cue matcher poisoned"))?;
+        let addition = guide::GuideBankAddition::new(bank, cue_matcher.as_ref());
+        let (response, result) = mpsc::sync_channel(1);
+        loader
+            .send(RendererUpdate::AddGuides(addition, response))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "sampler has stopped"))?;
+        self.process_pending_updates();
+        let ids = result
+            .recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "sampler has stopped"))??;
+        registries.guides.extend(configs);
+        Ok(ids)
+    }
+
     pub fn load_cues(
         &self,
         configs: impl IntoIterator<Item = CueConfig>,
@@ -571,6 +634,7 @@ struct SamplerOptions<W> {
     pad_bank: Option<PadSampleBank>,
     pad_eq: TonicPadEqConfig,
     track_bank: Option<TrackBank>,
+    guide_bank: Option<GuideBank>,
     cue_bank: Option<CueBank>,
     message_queue: Option<SamplerMessageQueue>,
     events: bool,
@@ -628,10 +692,16 @@ impl<W: BufferedStereoWriter> SamplerOptions<W> {
         };
         let min_rate = rates.iter().copied().min();
         let track_count = self.track_bank.as_ref().map_or(0, TrackBank::len);
+        let guide_count = self.guide_bank.as_ref().map_or(0, GuideBank::len);
         let cue_count = self.cue_bank.as_ref().map_or(0, CueBank::len);
         let registries = SamplerRegistries {
             tracks: self
                 .track_bank
+                .as_ref()
+                .map(|bank| bank.configs().cloned().collect())
+                .unwrap_or_default(),
+            guides: self
+                .guide_bank
                 .as_ref()
                 .map(|bank| bank.configs().cloned().collect())
                 .unwrap_or_default(),
@@ -691,7 +761,15 @@ impl<W: BufferedStereoWriter> SamplerOptions<W> {
             .iter()
             .copied()
             .max()
-            .map(|rate| Renderer::new(pack, rate, self.track_bank, self.cue_bank.as_ref()))
+            .map(|rate| {
+                Renderer::new(
+                    pack,
+                    rate,
+                    self.track_bank,
+                    self.guide_bank,
+                    self.cue_bank.as_ref(),
+                )
+            })
             .transpose()?;
         let (track_loader, track_updates) = mpsc::channel();
         let (renderer_loader, renderer_updates) = mpsc::channel();
@@ -711,6 +789,7 @@ impl<W: BufferedStereoWriter> SamplerOptions<W> {
                 .as_ref()
                 .map(|bank| PadControls::new(bank.len())),
             track_count,
+            guide_count,
             stop_sender,
             events.clone(),
         ));
@@ -1028,6 +1107,7 @@ pub struct SamplerBuilder<W = AudioDeviceWriter> {
     pad_bank: Option<PadSampleBank>,
     pad_eq: TonicPadEqConfig,
     track_bank: Option<TrackBank>,
+    guide_bank: Option<GuideBank>,
     cue_bank: Option<CueBank>,
     message_queue: Option<SamplerMessageQueue>,
     events: bool,
@@ -1047,6 +1127,7 @@ impl Sampler {
             pad_bank: None,
             pad_eq: TonicPadEqConfig::default(),
             track_bank: None,
+            guide_bank: None,
             cue_bank: None,
             message_queue: None,
             events: false,
@@ -1072,6 +1153,7 @@ impl<W> SamplerBuilder<W> {
             pad_bank: self.pad_bank,
             pad_eq: self.pad_eq,
             track_bank: self.track_bank,
+            guide_bank: self.guide_bank,
             cue_bank: self.cue_bank,
             message_queue: self.message_queue,
             events: self.events,
@@ -1105,6 +1187,11 @@ impl<W> SamplerBuilder<W> {
 
     pub fn with_track_bank(mut self, bank: TrackBank) -> Self {
         self.track_bank = Some(bank);
+        self
+    }
+
+    pub fn with_guide_bank(mut self, bank: GuideBank) -> Self {
+        self.guide_bank = Some(bank);
         self
     }
 
@@ -1144,6 +1231,7 @@ impl<W: BufferedStereoWriter> SamplerBuilder<W> {
             pad_bank: self.pad_bank,
             pad_eq: self.pad_eq,
             track_bank: self.track_bank,
+            guide_bank: self.guide_bank,
             cue_bank: self.cue_bank,
             message_queue: self.message_queue,
             events: self.events,
@@ -1169,6 +1257,73 @@ mod tests {
             path: wavs.track("intro", 48_000, 1, &[12_288], 0).path,
         }])
         .unwrap()
+    }
+
+    #[test]
+    fn renders_a_loaded_guide_without_loading_a_track() {
+        let wavs = TestWavs::new();
+        let verse = wavs.track("verse", 1_280, 1, &[8_192; 128], 0);
+        let chorus = wavs.track("chorus", 1_280, 1, &[16_384; 128], 0);
+        let cues = CueBank::load([
+            CueConfig {
+                id: "verse".into(),
+                path: verse.path,
+            },
+            CueConfig {
+                id: "chorus".into(),
+                path: chorus.path,
+            },
+        ])
+        .unwrap();
+        let guides = GuideBank::load([GuideConfig {
+            id: "song".into(),
+            sections: vec![
+                GuideSection {
+                    name: "Verse".into(),
+                    bars: 1,
+                },
+                GuideSection {
+                    name: "Chorus".into(),
+                    bars: 1,
+                },
+            ],
+        }])
+        .unwrap();
+        let guide = guides.id("song").unwrap();
+        let mut sampler = Sampler::builder()
+            .with_audio_writer(CallbackWriter)
+            .with_mode(Mode::Hard)
+            .with_guide_bank(guides)
+            .with_cue_bank(cues)
+            .with_sample_pack(click_pack(vec![0.5; 2], vec![0.25; 2]))
+            .build()
+            .unwrap();
+        let controller = sampler.get_controller();
+        controller.set_click_volume(0.0).unwrap();
+        controller.set_guide(Some(guide)).unwrap();
+        controller.start().unwrap();
+
+        let mut rendered = Vec::new();
+        let mut buffer = [[0.0; 2]; BUFFER_FRAMES];
+        for _ in 0..44 {
+            sampler.audio[0](&mut buffer);
+            rendered.extend_from_slice(&buffer);
+        }
+
+        let onsets: Vec<_> = rendered
+            .iter()
+            .enumerate()
+            .filter(|(index, frame)| {
+                **frame != [0.0; 2] && (*index == 0 || rendered[*index - 1] == [0.0; 2])
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(onsets, [0, 5_120]);
+        assert_eq!(rendered[0], [0.25; 2]);
+        assert_eq!(rendered[5_120], [0.5; 2]);
+        assert!(sampler.list_tracks().unwrap().is_empty());
+        assert_eq!(sampler.list_guides().unwrap().len(), 1);
+        assert_eq!(controller.playback_status().unwrap().track, None);
     }
 
     fn click_pack(hard: Vec<f32>, soft: Vec<f32>) -> SamplePack {
