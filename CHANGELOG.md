@@ -4,6 +4,8 @@ Notable changes to samplerlib are recorded here.
 
 ## Unreleased
 
+## 0.2.1
+
 - Breaking change — beat offset and musical key detection now use
   `BeatOffsetStreamAnalyzer` and `MusicalKeyStreamAnalyzer` exclusively.
   Feed mono PCM through `process_chunk` and call `finalize` at the end.
