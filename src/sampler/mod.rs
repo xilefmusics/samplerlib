@@ -2121,8 +2121,8 @@ mod tests {
             events.recv_timeout(Duration::from_secs(2)),
             Ok(SamplerEvent::Stopped)
         );
-        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         worker.join().unwrap();
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[test]
