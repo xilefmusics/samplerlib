@@ -9,7 +9,7 @@ Enable the `process-voice-cue` Cargo feature. It can be used without the
 sampler feature:
 
 ```toml
-samplerlib = { version = "0.2.1", default-features = false, features = ["process-voice-cue"] }
+samplerlib = { version = "0.3.0", default-features = false, features = ["process-voice-cue"] }
 ```
 
 Process an audio file in memory and inspect the review result before using it:

@@ -4,6 +4,15 @@ Notable changes to samplerlib are recorded here.
 
 ## Unreleased
 
+## 0.3.0
+
+- Breaking change — Refactor sampler configuration and event listening around
+  per-source registration, rename `Mode` to `ClickMode`, and replace guide
+  banks with cue based registration.
+- Add the `play` CLI command for playback with click, pad, track, and guide
+  inputs.
+- Fix a listener disconnection race during sampler shutdown.
+
 ## 0.2.1
 
 - Breaking change — beat offset and musical key detection now use
