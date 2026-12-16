@@ -299,6 +299,51 @@ fn section_jump_waits_for_section_end_and_latest_request_wins() {
 }
 
 #[test]
+fn deferred_section_jump_does_not_repeat_the_destination_count_in() {
+    let wavs = TestWavs::new();
+    let mut config = wavs.track("song", 1280, 1, &[0; 8192], 0);
+    config.config.sections = [("Intro", 2), ("Verse", 1)]
+        .into_iter()
+        .map(|(name, bars)| TrackSection {
+            name: name.into(),
+            bars,
+        })
+        .collect();
+    let bank = TrackBank::from_test_files([config]).unwrap();
+    let track = bank.id("song").unwrap();
+    let cue = wavs.track("verse", 1280, 1, &[8192], 0);
+    let cues = CueBank::load([CueConfig {
+        id: cue.config.id,
+        path: cue.path,
+    }])
+    .unwrap();
+    let mut sampler = Sampler::builder()
+        .with_audio_writer(Writer(1280))
+        .with_track_bank(bank)
+        .with_cue_bank(cues)
+        .with_click_samples(click_samples())
+        .with_bpm(300.0)
+        .build()
+        .unwrap();
+    let sender = sampler.sender();
+    sender.send(SamplerMessage::SetClickVolume(0.0)).unwrap();
+    sender.send(SamplerMessage::SetTrack(Some(track))).unwrap();
+    sender.send(SamplerMessage::Start).unwrap();
+    let callback = &mut sampler.audio[0];
+    let mut frames = record(callback, 1);
+    frames.extend(record(callback, 8));
+    sender.send(SamplerMessage::JumpToSection(1)).unwrap();
+    frames.extend(record(callback, 16));
+
+    let count_in_frames: Vec<_> = frames
+        .iter()
+        .enumerate()
+        .filter_map(|(index, frame)| (frame[0] == 0.25).then_some(index))
+        .collect();
+    assert_eq!(count_in_frames, [2048]);
+}
+
+#[test]
 fn track_toggle_waits_for_a_bar_and_restarts_the_last_selection() {
     let wavs = TestWavs::new();
     let bank = TrackBank::from_test_files([

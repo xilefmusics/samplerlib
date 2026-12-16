@@ -759,10 +759,7 @@ impl TrackPlayer {
                     cursor.next_section = index;
                     cursor.next_section_looping = None;
                     cursor.start_section(section.bars, false);
-                    return (
-                        Some(track.section_count_ins[index]),
-                        Some(SamplerEvent::SectionJumped { index }),
-                    );
+                    return (None, Some(SamplerEvent::SectionJumped { index }));
                 }
                 let reason = if index >= track.config.sections.len() {
                     SectionJumpError::UnknownSection
