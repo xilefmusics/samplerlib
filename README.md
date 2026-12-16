@@ -109,8 +109,9 @@ playback includes a one-bar lead-in so the guide speaks the first section before
 the track reaches its configured beat offset. With a guide arrangement loaded,
 the command lists its sections and repeatedly prompts for a one-based section
 number or `l` to loop the current section. Each number queues a jump to that
-section after the current section finishes. A later selection during the same
-section replaces the earlier one. Press Ctrl-D to stop playback.
+section after the current section finishes, disabling its loop if needed. A
+later selection during the same section replaces the earlier one. Press Ctrl-D
+to stop playback.
 
 For example, `arrangement.json` can contain:
 

@@ -617,6 +617,11 @@ impl Renderer {
             if let Some(index) = section_jump {
                 track.schedule_jump_to_section(index);
             }
+            let section_loop = if section_jump.is_some() {
+                Some(false)
+            } else {
+                section_loop
+            };
             let (count_in, event) = track.count_in_at_downbeat(section_loop, meter);
             if let Some(event) = event {
                 controls.emit(event);

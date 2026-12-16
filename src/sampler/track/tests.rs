@@ -1473,7 +1473,7 @@ fn loops_a_section_that_ends_at_the_end_of_the_wav() {
 }
 
 #[test]
-fn section_jump_waits_for_a_loop_to_finish_and_latest_request_wins() {
+fn section_jump_disables_loop_and_latest_request_wins() {
     let wavs = TestWavs::new();
     let mut config = wavs.track("song", 1280, 1, &[100; 8192], 0);
     config.config.sections = ["Intro", "VERSE_1 (repeat)", "Ending"]
@@ -1511,34 +1511,7 @@ fn section_jump_waits_for_a_loop_to_finish_and_latest_request_wins() {
     );
 
     sender.send(SamplerMessage::JumpToSection(2)).unwrap();
-    record(&mut sampler.audio[0], 8);
-    assert_eq!(
-        sampler
-            .playback_status()
-            .track
-            .unwrap()
-            .section
-            .unwrap()
-            .index,
-        0
-    );
     sender.send(SamplerMessage::JumpToSection(1)).unwrap();
-    record(&mut sampler.audio[0], 8);
-    assert_eq!(
-        sampler
-            .playback_status()
-            .track
-            .unwrap()
-            .section
-            .unwrap()
-            .index,
-        0
-    );
-    assert!(!events
-        .try_iter()
-        .any(|event| matches!(event, SamplerEvent::SectionJumped { .. })));
-
-    sender.send(SamplerMessage::SetSectionLoop(false)).unwrap();
     record(&mut sampler.audio[0], 8);
     let jumped = sampler.playback_status().track.unwrap().section.unwrap();
     assert_eq!((jumped.index, jumped.looping), (1, false));
