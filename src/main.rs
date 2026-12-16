@@ -245,6 +245,16 @@ fn run_play(options: PlayOptions) -> Result<(), Box<dyn Error>> {
         .as_deref()
         .map(load_guide_json)
         .transpose()?;
+    let guide_sections = arrangement
+        .as_ref()
+        .map(|config| {
+            config
+                .sections
+                .iter()
+                .map(|section| section.name.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let sample = options.track.as_deref().map(load_sample).transpose()?;
     if sample.is_some() || arrangement.is_some() {
         let config = match (arrangement, options.track.as_deref()) {
@@ -342,10 +352,51 @@ fn run_play(options: PlayOptions) -> Result<(), Box<dyn Error>> {
     }
 
     print_playback_status(&controller)?;
-    for event in events {
-        eprintln!("sampler event: {event:?}");
+    if guide_sections.is_empty() {
+        for event in events {
+            eprintln!("sampler event: {event:?}");
+        }
+    } else {
+        println!("Guide sections:");
+        for (index, section) in guide_sections.iter().enumerate() {
+            println!("{}. {section}", index + 1);
+        }
+        println!("Enter a section number to jump. Press Ctrl-D to stop.");
+        let _event_listener = std::thread::spawn(move || {
+            for event in events {
+                eprintln!("sampler event: {event:?}");
+            }
+        });
+        loop {
+            print!("Section number: ");
+            io::stdout().flush()?;
+            let mut input = String::new();
+            if io::stdin().read_line(&mut input)? == 0 {
+                break;
+            }
+            match parse_section_number(&input, guide_sections.len()) {
+                Some(index) => {
+                    controller.jump_to_section(index)?;
+                    println!(
+                        "Jump queued to section {}: {}",
+                        index + 1,
+                        guide_sections[index]
+                    );
+                }
+                None => eprintln!("Enter a number from 1 to {}.", guide_sections.len()),
+            }
+        }
     }
     Ok(())
+}
+
+fn parse_section_number(input: &str, section_count: usize) -> Option<usize> {
+    input
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|number| (1..=section_count).contains(number))
+        .map(|number| number - 1)
 }
 
 fn print_playback_status(controller: &SamplerController) -> io::Result<()> {
@@ -748,6 +799,15 @@ mod tests {
                 bars: 8,
             }]
         );
+    }
+
+    #[test]
+    fn section_numbers_map_from_one_based_input_to_section_indices() {
+        assert_eq!(parse_section_number("1", 3), Some(0));
+        assert_eq!(parse_section_number(" 3\n", 3), Some(2));
+        assert_eq!(parse_section_number("0", 3), None);
+        assert_eq!(parse_section_number("4", 3), None);
+        assert_eq!(parse_section_number("verse", 3), None);
     }
 
     #[test]

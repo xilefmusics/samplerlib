@@ -220,6 +220,7 @@ fn playback_status_follows_count_in_section_bars_loop_and_pause() {
     assert!(!mixer.guide_enabled);
 
     sender.send(SamplerMessage::Start).unwrap();
+    sender.send(SamplerMessage::SetSectionLoop(false)).unwrap();
     sender.send(SamplerMessage::JumpToSection(0)).unwrap();
     record(&mut sampler.audio[0], 8);
     let jumped = sampler.playback_status().track.unwrap().section.unwrap();
@@ -241,6 +242,60 @@ fn playback_status_follows_count_in_section_bars_loop_and_pause() {
         events.try_recv(),
         Ok(SamplerEvent::SectionChanged { section: None })
     );
+}
+
+#[test]
+fn section_jump_waits_for_section_end_and_latest_request_wins() {
+    let wavs = TestWavs::new();
+    let mut config = wavs.track("song", 1280, 1, &[100; 8192], 0);
+    config.config.sections = [("Intro", 2), ("Verse", 1), ("Chorus", 1)]
+        .into_iter()
+        .map(|(name, bars)| TrackSection {
+            name: name.into(),
+            bars,
+        })
+        .collect();
+    let bank = TrackBank::from_test_files([config]).unwrap();
+    let track = bank.id("song").unwrap();
+    let mut sampler = Sampler::builder()
+        .with_audio_writer(Writer(1280))
+        .with_track_bank(bank)
+        .with_bpm(300.0)
+        .build()
+        .unwrap();
+    let events = sampler.listen().unwrap();
+    let sender = sampler.sender();
+    sender.send(SamplerMessage::SetTrack(Some(track))).unwrap();
+    sender.send(SamplerMessage::Start).unwrap();
+    record(&mut sampler.audio[0], 1);
+    record(&mut sampler.audio[0], 8);
+    assert_eq!(
+        sampler
+            .playback_status()
+            .track
+            .unwrap()
+            .section
+            .unwrap()
+            .index,
+        0
+    );
+    events.try_iter().for_each(drop);
+
+    sender.send(SamplerMessage::JumpToSection(2)).unwrap();
+    record(&mut sampler.audio[0], 8);
+    let current = sampler.playback_status().track.unwrap().section.unwrap();
+    assert_eq!((current.index, current.bar), (0, 2));
+    assert!(!events
+        .try_iter()
+        .any(|event| matches!(event, SamplerEvent::SectionJumped { .. })));
+
+    sender.send(SamplerMessage::JumpToSection(1)).unwrap();
+    record(&mut sampler.audio[0], 8);
+    let jumped = sampler.playback_status().track.unwrap().section.unwrap();
+    assert_eq!((jumped.index, jumped.bar), (1, 1));
+    assert!(events
+        .try_iter()
+        .any(|event| event == SamplerEvent::SectionJumped { index: 1 }));
 }
 
 #[test]
@@ -482,8 +537,14 @@ fn keeps_transposed_attacks_aligned_when_tempo_changes_with_a_section_jump_and_l
         (first_bar * 2 - frames.len()) / BUFFER_FRAMES,
     ));
     for message in [
-        SamplerMessage::JumpToSection(1),
-        SamplerMessage::SetSectionLoop(true),
+        SamplerMessage::ApplyChanges(NextBarChange {
+            id: 1,
+            section: Some(SectionJump {
+                index: 1,
+                looping: true,
+            }),
+            ..NextBarChange::default()
+        }),
         SamplerMessage::SetBpm(375.0),
     ] {
         sender.send(message).unwrap();
@@ -838,8 +899,9 @@ fn applies_a_live_change_on_one_downbeat_and_reports_an_invalid_jump() {
     assert_eq!(sampler.controls.audio().unwrap().meter(), Meter::SixEight);
     assert_eq!(frames[1_599..1_602], [[0.25; 2]; 3]);
 
+    sender.send(SamplerMessage::SetSectionLoop(false)).unwrap();
     sender.send(SamplerMessage::JumpToSection(0)).unwrap();
-    frames.extend(record(&mut sampler.audio[0], 5));
+    frames.extend(record(&mut sampler.audio[0], 7));
     assert_eq!(
         events.try_recv(),
         Ok(SamplerEvent::SectionJumped { index: 0 })
@@ -1190,8 +1252,15 @@ fn counts_in_on_the_eighth_bar_and_plays_the_entire_chorus_loop() {
     let queue = SamplerMessageQueue::new();
     for message in [
         SamplerMessage::SetClickVolume(0.0),
-        SamplerMessage::JumpToSection(1),
-        SamplerMessage::SetSectionLoop(true),
+        SamplerMessage::ApplyChanges(NextBarChange {
+            id: 1,
+            track: Some(TrackSelection::Select(track)),
+            section: Some(SectionJump {
+                index: 1,
+                looping: true,
+            }),
+            ..NextBarChange::default()
+        }),
         SamplerMessage::Start,
     ] {
         queue.send(message).unwrap();
@@ -1359,19 +1428,9 @@ fn loops_a_section_that_ends_at_the_end_of_the_wav() {
 }
 
 #[test]
-fn jumps_out_of_a_loop_and_can_jump_back_after_eof() {
+fn section_jump_waits_for_a_loop_to_finish_and_latest_request_wins() {
     let wavs = TestWavs::new();
-    let cues = CueBank::load([("verse-1", 4096), ("verse", 8192)].map(|(name, sample)| {
-        let cue = wavs.track(name, 1_000, 1, &[sample], 0);
-        CueConfig {
-            id: cue.config.id,
-            path: cue.path,
-        }
-    }))
-    .unwrap();
-    let pcm = [vec![4096; 800], vec![8192; 800], vec![16384; 800]].concat();
-    let mut config = wavs.track("song", 1_000, 1, &pcm, 0);
-    config.config.bpm = 300.0;
+    let mut config = wavs.track("song", 1280, 1, &[100; 8192], 0);
     config.config.sections = ["Intro", "VERSE_1 (repeat)", "Ending"]
         .map(|name| TrackSection {
             name: name.into(),
@@ -1382,44 +1441,65 @@ fn jumps_out_of_a_loop_and_can_jump_back_after_eof() {
     let track = bank.id("song").unwrap();
     let mut sampler = Sampler::builder()
         .with_track_bank(bank)
-        .with_cue_bank(cues)
-        .with_audio_writer(Writer(1_000))
+        .with_audio_writer(Writer(1280))
         .with_bpm(300.0)
-        .with_click_samples(click_samples())
-        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .build()
         .unwrap();
+    let events = sampler.listen().unwrap();
     let sender = sampler.sender();
-    sender.send(SamplerMessage::SetClickVolume(0.0)).unwrap();
     sender.send(SamplerMessage::SetTrack(Some(track))).unwrap();
     sender.send(SamplerMessage::Start).unwrap();
-    let callback = &mut sampler.audio[0];
-    let mut frames = record(callback, 1);
-    sender.send(SamplerMessage::SetSectionLoop(true)).unwrap();
-    sender.send(SamplerMessage::JumpToSection(3)).unwrap();
-    frames.extend(record(callback, 6));
-    sender.send(SamplerMessage::JumpToSection(1)).unwrap();
-    sender.send(SamplerMessage::JumpToSection(2)).unwrap();
-    frames.extend(record(callback, 13));
-    sender.send(SamplerMessage::JumpToSection(1)).unwrap();
-    frames.extend(record(callback, 19));
+    record(&mut sampler.audio[0], 1);
+    record(&mut sampler.audio[0], 8);
+    events.try_iter().for_each(drop);
 
-    assert_eq!(frames[0], [0.25; 2]);
-    assert!(frames[1..800].iter().all(|&frame| frame == [0.0; 2]));
-    assert_eq!(frames[800], [0.375; 2]);
-    assert!(frames[801..1600].iter().all(|&frame| frame == [0.125; 2]));
-    assert_eq!(frames[1599], [0.125; 2]);
-    assert_eq!(
-        frames[1600..1605],
-        [0.375, 0.18359375, 0.3125, 0.44140625, 0.5].map(|sample| [sample; 2])
+    sender.send(SamplerMessage::SetSectionLoop(true)).unwrap();
+    record(&mut sampler.audio[0], 8);
+    assert!(
+        sampler
+            .playback_status()
+            .track
+            .unwrap()
+            .section
+            .unwrap()
+            .looping
     );
-    assert!(frames[2400..3200].iter().all(|&frame| frame == [0.0; 2]));
+
+    sender.send(SamplerMessage::JumpToSection(2)).unwrap();
+    record(&mut sampler.audio[0], 8);
     assert_eq!(
-        frames[3200..3205],
-        [0.125, 0.0390625, 0.125, 0.2109375, 0.25].map(|sample| [sample; 2])
+        sampler
+            .playback_status()
+            .track
+            .unwrap()
+            .section
+            .unwrap()
+            .index,
+        0
     );
-    assert_eq!(frames[4000], [0.5; 2]);
-    assert!(frames[4004..4800] == frames[1604..2400]);
+    sender.send(SamplerMessage::JumpToSection(1)).unwrap();
+    record(&mut sampler.audio[0], 8);
+    assert_eq!(
+        sampler
+            .playback_status()
+            .track
+            .unwrap()
+            .section
+            .unwrap()
+            .index,
+        0
+    );
+    assert!(!events
+        .try_iter()
+        .any(|event| matches!(event, SamplerEvent::SectionJumped { .. })));
+
+    sender.send(SamplerMessage::SetSectionLoop(false)).unwrap();
+    record(&mut sampler.audio[0], 8);
+    let jumped = sampler.playback_status().track.unwrap().section.unwrap();
+    assert_eq!((jumped.index, jumped.looping), (1, false));
+    assert!(events
+        .try_iter()
+        .any(|event| event == SamplerEvent::SectionJumped { index: 1 }));
 }
 
 #[test]
@@ -1441,8 +1521,15 @@ fn queues_a_looping_section_jump_with_track_tempo_meter_and_offset() {
     let messages = SamplerMessageQueue::new();
     for message in [
         SamplerMessage::SetClickVolume(0.0),
-        SamplerMessage::JumpToSection(1),
-        SamplerMessage::SetSectionLoop(true),
+        SamplerMessage::ApplyChanges(NextBarChange {
+            id: 1,
+            track: Some(TrackSelection::Select(track)),
+            section: Some(SectionJump {
+                index: 1,
+                looping: true,
+            }),
+            ..NextBarChange::default()
+        }),
         SamplerMessage::Start,
     ] {
         messages.send(message).unwrap();
