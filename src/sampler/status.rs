@@ -1,4 +1,4 @@
-use super::{Meter, Mode, MusicalKey, PadId, TrackId, TrackSelection, TransportState};
+use super::{ClickMode, Meter, MusicalKey, PadId, TrackId, TrackSelection, TransportState};
 use std::sync::atomic::{
     AtomicU64,
     Ordering::{Relaxed, SeqCst},
@@ -18,7 +18,7 @@ pub struct PlaybackStatus {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MixerStatus {
     pub meter: Meter,
-    pub mode: Mode,
+    pub click_mode: ClickMode,
     pub click_volume: f32,
     pub guide_enabled: bool,
     pub guide_volume: f32,

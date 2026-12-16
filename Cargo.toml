@@ -51,6 +51,7 @@ required-features = ["sampler", "detect-beat-offset", "detect-bpm", "detect-musi
 default = ["sampler"]
 bin = [
     "dep:clap",
+    "sampler",
     "audio-reader",
     "detect-beat-offset",
     "detect-bpm",

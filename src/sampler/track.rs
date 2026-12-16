@@ -1,12 +1,17 @@
 use super::control::{click_interval, validate_bpm, CountIn};
 use super::{
-    Meter, MusicalKey, SamplerEvent, SectionJumpError, TrackPhase, TrackPlaybackStatus,
-    TrackSectionPosition,
+    Meter, MusicalKey, SectionJumpError, TrackPhase, TrackPlaybackStatus, TrackSectionPosition,
 };
-use crate::sample::{decode_mp3, decode_wave, Sample};
-use std::collections::{HashMap, VecDeque};
+use crate::sample::Sample;
+#[cfg(test)]
+use crate::sample::{decode_mp3, decode_wave};
+#[cfg(test)]
+use std::collections::HashMap;
+use std::collections::VecDeque;
+#[cfg(test)]
 use std::fs;
 use std::io;
+#[cfg(test)]
 use std::path::PathBuf;
 
 const TRACK_CROSSFADE_MS: u64 = 5;
@@ -23,11 +28,10 @@ pub struct TrackId(pub u32);
 #[derive(Clone, Debug)]
 pub struct TrackConfig {
     pub id: String,
-    pub path: PathBuf,
     pub bpm: f64,
     pub key: MusicalKey,
-    pub offset: i64,
-    pub offset_beats: i64,
+    pub offset_frames_till_first_beat: i64,
+    pub offset_beats_till_first_bar: i64,
     pub sections: Vec<TrackSection>,
 }
 
@@ -37,21 +41,51 @@ pub struct TrackSection {
     pub bars: u32,
 }
 
-pub struct TrackBank {
+impl TrackConfig {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            bpm: 120.0,
+            key: MusicalKey::A,
+            offset_frames_till_first_beat: 0,
+            offset_beats_till_first_bar: 0,
+            sections: Vec::new(),
+        }
+    }
+
+    pub fn with_bpm(mut self, bpm: f64) -> Self {
+        self.bpm = bpm;
+        self
+    }
+
+    pub fn with_key(mut self, key: MusicalKey) -> Self {
+        self.key = key;
+        self
+    }
+
+    pub fn with_offset(
+        mut self,
+        offset_frames_till_first_beat: i64,
+        offset_beats_till_first_bar: i64,
+    ) -> Self {
+        self.offset_frames_till_first_beat = offset_frames_till_first_beat;
+        self.offset_beats_till_first_bar = offset_beats_till_first_bar;
+        self
+    }
+
+    pub fn with_sections(mut self, sections: impl IntoIterator<Item = TrackSection>) -> Self {
+        self.sections = sections.into_iter().collect();
+        self
+    }
+}
+
+pub(super) struct TrackBank {
     tracks: Vec<Track>,
+    #[cfg(test)]
     ids: HashMap<String, TrackId>,
-    section_count_in_timing: SectionCountInTiming,
-    loop_count_in_on_final_bar: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SectionCountInTiming {
-    AtStart,
-    InRecording,
-    BeforeStart,
-}
-
-pub struct TrackBankAddition {
+pub(super) struct TrackBankAddition {
     bank: TrackBank,
     offset: usize,
     next: Option<Box<TrackBankAddition>>,
@@ -59,7 +93,10 @@ pub struct TrackBankAddition {
 }
 
 impl TrackBankAddition {
-    pub fn new(mut bank: TrackBank, cue_matcher: Option<&super::cue::CueMatcher>) -> Box<Self> {
+    pub(super) fn new(
+        mut bank: TrackBank,
+        cue_matcher: Option<&super::cue::CueMatcher>,
+    ) -> Box<Self> {
         prepare_section_count_ins(&mut bank, cue_matcher);
         let ids = (0..bank.len()).map(|index| TrackId(index as u32)).collect();
         Box::new(Self {
@@ -78,60 +115,63 @@ struct Track {
     start_frame: i64,
     section_start_bars: Vec<u64>,
     section_count_ins: Vec<CountIn>,
-    pcm: Vec<f32>,
+    pcm: Option<Vec<f32>>,
 }
 
 impl TrackBank {
-    pub fn load(configs: impl IntoIterator<Item = TrackConfig>) -> io::Result<Self> {
+    #[cfg(test)]
+    pub(super) fn from_test_files(
+        configs: impl IntoIterator<Item = tests::TestTrackConfig>,
+    ) -> io::Result<Self> {
         let mut tracks = Vec::new();
         let mut ids = HashMap::new();
-        for config in configs {
-            validate_config(&config)?;
+        for file_config in configs {
+            validate_config(&file_config.config)?;
             let id = u32::try_from(tracks.len()).map_err(|_| invalid("too many tracks"))?;
-            if ids.insert(config.id.clone(), TrackId(id)).is_some() {
-                return Err(invalid(format!("duplicate track ID {}", config.id)));
+            if ids
+                .insert(file_config.config.id.clone(), TrackId(id))
+                .is_some()
+            {
+                return Err(invalid(format!(
+                    "duplicate track ID {}",
+                    file_config.config.id
+                )));
             }
-            tracks.push(Track::load(config)?);
+            tracks.push(Track::load(file_config)?);
         }
         if tracks.is_empty() {
             return Err(invalid("at least one track must be configured"));
         }
-        Ok(Self {
-            tracks,
-            ids,
-            section_count_in_timing: SectionCountInTiming::AtStart,
-            loop_count_in_on_final_bar: false,
-        })
+        Ok(Self { tracks, ids })
     }
 
-    pub fn from_sample(config: TrackConfig, sample: Sample) -> io::Result<Self> {
+    pub(super) fn from_track(
+        config: TrackConfig,
+        sample: Option<Sample>,
+        sample_rate: u32,
+    ) -> io::Result<Self> {
         validate_config(&config)?;
+        #[cfg(test)]
         let id = config.id.clone();
+        let track = match sample {
+            Some(sample) => Track::from_sample(config, sample)?,
+            None => {
+                if config.sections.is_empty() {
+                    return Err(invalid(
+                        "a track without audio must contain at least one section",
+                    ));
+                }
+                Track::without_audio(config, sample_rate)?
+            }
+        };
         Ok(Self {
-            tracks: vec![Track::from_sample(config, sample)?],
+            tracks: vec![track],
+            #[cfg(test)]
             ids: HashMap::from([(id, TrackId(0))]),
-            section_count_in_timing: SectionCountInTiming::AtStart,
-            loop_count_in_on_final_bar: false,
         })
     }
 
-    pub fn with_section_count_in_before_start(mut self) -> Self {
-        self.section_count_in_timing = SectionCountInTiming::InRecording;
-        self.loop_count_in_on_final_bar = true;
-        self
-    }
-
-    pub fn with_generated_track_count_in(mut self) -> Self {
-        self.section_count_in_timing = SectionCountInTiming::BeforeStart;
-        self.loop_count_in_on_final_bar = true;
-        self
-    }
-
-    pub fn with_loop_count_in_on_final_bar(mut self) -> Self {
-        self.loop_count_in_on_final_bar = true;
-        self
-    }
-
+    #[cfg(test)]
     pub fn id(&self, id: &str) -> Option<TrackId> {
         self.ids.get(id).copied()
     }
@@ -140,6 +180,7 @@ impl TrackBank {
         self.tracks.iter().map(|track| &track.config)
     }
 
+    #[cfg(test)]
     pub fn sections(&self, id: TrackId) -> Option<&[TrackSection]> {
         self.tracks
             .get(id.0 as usize)
@@ -149,20 +190,17 @@ impl TrackBank {
     pub fn len(&self) -> usize {
         self.tracks.len()
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.tracks.is_empty()
-    }
 }
 
 impl Track {
-    fn load(config: TrackConfig) -> io::Result<Self> {
-        let mp3 = config
-            .path
+    #[cfg(test)]
+    fn load(file_config: tests::TestTrackConfig) -> io::Result<Self> {
+        let tests::TestTrackConfig { config, path } = file_config;
+        let mp3 = path
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| extension.eq_ignore_ascii_case("mp3"));
-        let (rate, channels, pcm) = fs::read(&config.path)
+        let (rate, channels, pcm) = fs::read(&path)
             .and_then(|bytes| {
                 if mp3 {
                     decode_mp3(bytes)
@@ -171,7 +209,7 @@ impl Track {
                 }
             })
             .map_err(|error| {
-                io::Error::new(error.kind(), format!("{}: {error}", config.path.display()))
+                io::Error::new(error.kind(), format!("{}: {error}", path.display()))
             })?;
         Self::from_pcm(config, rate, channels, pcm)
     }
@@ -188,38 +226,31 @@ impl Track {
     fn from_pcm(config: TrackConfig, rate: u32, channels: u16, pcm: Vec<f32>) -> io::Result<Self> {
         if !matches!(channels, 1 | 2) {
             return Err(invalid(format!(
-                "{}: track audio must be mono or stereo",
-                config.path.display()
+                "track {}: audio must be mono or stereo",
+                config.id
             )));
         }
         let channels = usize::from(channels);
-        let beat_frames =
-            (config.offset_beats as f64 * 60.0 * f64::from(rate) / config.bpm).round();
+        let beat_frames = (config.offset_beats_till_first_bar as f64 * 60.0 * f64::from(rate)
+            / config.bpm)
+            .round();
         if !(i64::MIN as f64..i64::MAX as f64).contains(&beat_frames) {
             return Err(invalid(format!(
-                "{}: beat offset exceeds the supported source frame range",
-                config.path.display()
+                "track {}: beat offset exceeds the supported source frame range",
+                config.id
             )));
         }
         let start_frame = config
-            .offset
+            .offset_frames_till_first_beat
             .checked_add(beat_frames as i64)
             .filter(|&frame| frame < (pcm.len() / channels) as i64)
             .ok_or_else(|| {
                 invalid(format!(
-                    "{}: combined track offset must precede the end of the audio file and fit in a signed frame count",
-                    config.path.display()
+                    "track {}: combined offset must precede the end of the audio and fit in a signed frame count",
+                    config.id
                 ))
             })?;
-        let section_start_bars = config
-            .sections
-            .iter()
-            .scan(0_u64, |bar, section| {
-                let start = *bar;
-                *bar = bar.saturating_add(u64::from(section.bars));
-                Some(start)
-            })
-            .collect();
+        let section_start_bars = section_start_bars(&config);
         Ok(Self {
             config,
             rate,
@@ -227,7 +258,23 @@ impl Track {
             start_frame,
             section_start_bars,
             section_count_ins: Vec::new(),
-            pcm,
+            pcm: Some(pcm),
+        })
+    }
+
+    fn without_audio(config: TrackConfig, rate: u32) -> io::Result<Self> {
+        if rate == 0 {
+            return Err(invalid("track sample rate must be nonzero"));
+        }
+        let section_start_bars = section_start_bars(&config);
+        Ok(Self {
+            config,
+            rate,
+            channels: 2,
+            start_frame: 0,
+            section_start_bars,
+            section_count_ins: Vec::new(),
+            pcm: None,
         })
     }
 
@@ -236,19 +283,22 @@ impl Track {
         let frames_per_bar =
             click_interval(self.config.bpm, self.rate) * meter.eighth_notes_per_bar() as f64;
         let frame = i128::from(self.start_frame) + (bar as f64 * frames_per_bar).round() as i128;
-        i64::try_from(frame)
-            .ok()
-            .filter(|&frame| frame < (self.pcm.len() / self.channels) as i64)
+        i64::try_from(frame).ok()
     }
 
     fn frame(&self, index: usize) -> [f32; 2] {
         let i = index * self.channels;
-        [self.pcm[i], self.pcm[i + self.channels - 1]]
+        let pcm = self
+            .pcm
+            .as_ref()
+            .expect("audio frame requires track samples");
+        [pcm[i], pcm[i + self.channels - 1]]
     }
 
     fn sample_at(&self, position: TrackPosition, denominator: u64) -> Option<[f32; 2]> {
+        let pcm = self.pcm.as_ref()?;
         let frame = usize::try_from(position.frame).ok()?;
-        let end = self.pcm.len() / self.channels;
+        let end = pcm.len() / self.channels;
         if frame >= end {
             return None;
         }
@@ -262,6 +312,18 @@ impl Track {
             first[channel] + (second[channel] - first[channel]) * fraction
         }))
     }
+}
+
+fn section_start_bars(config: &TrackConfig) -> Vec<u64> {
+    config
+        .sections
+        .iter()
+        .scan(0_u64, |bar, section| {
+            let start = *bar;
+            *bar = bar.saturating_add(u64::from(section.bars));
+            Some(start)
+        })
+        .collect()
 }
 
 fn validate_config(config: &TrackConfig) -> io::Result<()> {
@@ -296,8 +358,6 @@ pub struct TrackPlayer {
 #[derive(Clone)]
 struct TrackCursor {
     id: TrackId,
-    section_count_in_before_start: bool,
-    loop_count_in_on_final_bar: bool,
     position: TrackPosition,
     playback_rate: f64,
     source_step: u64,
@@ -306,10 +366,10 @@ struct TrackCursor {
     lead_in_pending: bool,
     lead_in_bars_to_wait: u64,
     deferred_count_in: Option<CountIn>,
+    manual_count_in_pending: bool,
     initial_count_in_complete: bool,
     next_section: usize,
     next_section_looping: Option<bool>,
-    jump_next: Option<usize>,
     section: Option<SectionCursor>,
 }
 
@@ -429,6 +489,17 @@ impl TrackPlayer {
         self.track_count
     }
 
+    pub fn refresh_cues(&mut self, cue_matcher: Option<&super::cue::CueMatcher>) {
+        if let Some(bank) = &mut self.bank {
+            prepare_section_count_ins(bank, cue_matcher);
+        }
+        let mut addition = self.additions.as_deref_mut();
+        while let Some(current) = addition {
+            prepare_section_count_ins(&mut current.bank, cue_matcher);
+            addition = current.next.as_deref_mut();
+        }
+    }
+
     pub fn playback_status(&self) -> Option<TrackPlaybackStatus> {
         let cursor = self.cursor.as_ref()?;
         let track = track_in_banks(self.bank.as_ref(), &self.additions, cursor.id);
@@ -440,10 +511,14 @@ impl TrackPlayer {
                 looping: section.looping,
             }
         });
-        let phase = if cursor.position.frame >= (track.pcm.len() / track.channels) as i64 {
-            TrackPhase::Finished
-        } else if section.is_some() {
+        let phase = if section.is_some() {
             TrackPhase::Section
+        } else if track
+            .pcm
+            .as_ref()
+            .is_some_and(|pcm| cursor.position.frame >= (pcm.len() / track.channels) as i64)
+        {
+            TrackPhase::Finished
         } else if cursor.lead_in_pending || cursor.initial_count_in_complete {
             TrackPhase::CountIn
         } else {
@@ -507,25 +582,19 @@ impl TrackPlayer {
         self.history.clear();
         self.cursor = id.map(|id| {
             self.last_track = id;
-            let (count_in_timing, loop_count_in_on_final_bar) =
-                track_count_in_settings(self.bank.as_ref(), &self.additions, id);
             let track = track_in_banks(self.bank.as_ref(), &self.additions, id);
             let playback_rate = bpm / track.config.bpm;
-            let generated = count_in_timing == SectionCountInTiming::BeforeStart;
-            let lead_in_pending = manual_count_in.is_some()
-                || !track.config.sections.is_empty()
-                || (generated && guide_enabled);
+            let lead_in_pending =
+                manual_count_in.is_some() || !track.config.sections.is_empty() || guide_enabled;
             let bar_frames =
                 click_interval(track.config.bpm, track.rate) * meter.eighth_notes_per_bar() as f64;
-            let lead_in_bars = if lead_in_pending && generated {
+            let lead_in_bars = if lead_in_pending {
                 (track.start_frame as f64 / bar_frames).ceil().max(1.0) as u64
-            } else if lead_in_pending && count_in_timing == SectionCountInTiming::AtStart {
-                1
             } else {
                 0
             };
             let lead_in_frames = (lead_in_bars as f64 * bar_frames).round() as i128;
-            let start_frame = if generated && !lead_in_pending {
+            let start_frame = if !lead_in_pending {
                 track.start_frame.min(0)
             } else {
                 i128::from(track.start_frame)
@@ -535,8 +604,6 @@ impl TrackPlayer {
             let lead_in_bars_to_wait = lead_in_bars.saturating_sub(1);
             TrackCursor {
                 id,
-                section_count_in_before_start: count_in_timing != SectionCountInTiming::AtStart,
-                loop_count_in_on_final_bar,
                 position: TrackPosition {
                     frame: start_frame,
                     fraction: 0,
@@ -552,10 +619,10 @@ impl TrackPlayer {
                 } else {
                     None
                 },
+                manual_count_in_pending: manual_count_in.is_some(),
                 initial_count_in_complete: false,
                 next_section: 0,
                 next_section_looping: None,
-                jump_next: None,
                 section: None,
             }
         });
@@ -590,19 +657,7 @@ impl TrackPlayer {
         let frame = track
             .section_start_frame(index, meter)
             .ok_or(SectionJumpError::UnplayableSection)?;
-        if track_count_in_settings(self.bank.as_ref(), &self.additions, id).0
-            == SectionCountInTiming::InRecording
-        {
-            let lead_in = (click_interval(track.config.bpm, track.rate)
-                * meter.eighth_notes_per_bar() as f64)
-                .round() as i128;
-            i64::try_from(i128::from(frame) + lead_in)
-                .ok()
-                .filter(|&frame| frame < (track.pcm.len() / track.channels) as i64)
-                .ok_or(SectionJumpError::UnplayableSection)
-        } else {
-            Ok(frame)
-        }
+        Ok(frame)
     }
 
     pub fn jump_to_section(&mut self, index: usize, frame: i64, looping: bool) -> CountIn {
@@ -619,51 +674,33 @@ impl TrackPlayer {
         cursor.initial_count_in_complete = false;
         cursor.next_section = index;
         cursor.next_section_looping = None;
-        cursor.jump_next = None;
         cursor.start_section(track.config.sections[index].bars, looping);
         track.section_count_ins[index]
     }
 
-    pub fn schedule_jump_next(&mut self, index: usize) {
-        if let Some(cursor) = &mut self.cursor {
-            cursor.jump_next = Some(index);
-        }
-    }
-
-    pub fn count_in_at_downbeat(
-        &mut self,
-        section_loop: Option<bool>,
-        meter: Meter,
-    ) -> (Option<CountIn>, Option<SamplerEvent>) {
-        let Some(cursor) = self.cursor.as_mut() else {
-            return (None, None);
-        };
+    pub fn count_in_at_downbeat(&mut self, section_loop: Option<bool>) -> Option<CountIn> {
+        let cursor = self.cursor.as_mut()?;
         let track = track_in_banks(self.bank.as_ref(), &self.additions, cursor.id);
-        let section_count_in_before_start = cursor.section_count_in_before_start;
-        let loop_count_in_on_final_bar = cursor.loop_count_in_on_final_bar;
         if cursor.lead_in_pending {
             if section_loop.is_some() && !track.config.sections.is_empty() {
                 cursor.next_section_looping = section_loop;
             }
             if cursor.lead_in_bars_to_wait > 0 {
                 cursor.lead_in_bars_to_wait -= 1;
-                return (None, None);
+                return None;
             }
             cursor.lead_in_pending = false;
             cursor.initial_count_in_complete = true;
             let count_in = opening_count_in(cursor, track);
             cursor.deferred_count_in = None;
-            return (count_in, None);
+            cursor.manual_count_in_pending = false;
+            return count_in;
         }
-        let initial_count_in_complete = std::mem::take(&mut cursor.initial_count_in_complete);
-        let mut section_jump_event = None;
+        cursor.initial_count_in_complete = false;
         let completed = if let Some(current) = &mut cursor.section {
             let has_next_section = cursor.next_section < track.config.sections.len();
             let next_section_count_in = current.next_section_count_in
-                || (section_count_in_before_start
-                    && !current.looping
-                    && current.bars_remaining == 1
-                    && has_next_section);
+                || (!current.looping && current.bars_remaining == 1 && has_next_section);
             if let Some(enabled) = section_loop {
                 if next_section_count_in {
                     cursor.next_section_looping = Some(enabled);
@@ -673,11 +710,9 @@ impl TrackPlayer {
             }
             if current.bars_remaining > 0 {
                 current.bars_remaining -= 1;
-                current.next_section_count_in = section_count_in_before_start
-                    && !current.looping
-                    && current.bars_remaining == 0
-                    && has_next_section;
-                return (final_bar_count_in(cursor, track), None);
+                current.next_section_count_in =
+                    !current.looping && current.bars_remaining == 0 && has_next_section;
+                return final_bar_count_in(cursor, track);
             }
             if current.looping {
                 let index = cursor.next_section - 1;
@@ -685,73 +720,22 @@ impl TrackPlayer {
                 current.bars_remaining = track.config.sections[index].bars - 1;
                 cursor.seek_to_section(start);
                 self.stretch.invalidate();
-                let count_in = if loop_count_in_on_final_bar {
-                    final_bar_count_in(cursor, track)
-                } else {
-                    Some(track.section_count_ins[index])
-                };
-                return (count_in, None);
+                return final_bar_count_in(cursor, track);
             }
             true
         } else {
             false
         };
 
-        if completed {
-            cursor.section = None;
-            if let Some(index) = cursor.jump_next.take() {
-                let destination = if index >= track.config.sections.len() {
-                    Err(SectionJumpError::UnknownSection)
-                } else {
-                    track
-                        .section_start_frame(index, meter)
-                        .ok_or(SectionJumpError::UnplayableSection)
-                };
-                match destination {
-                    Ok(frame) => {
-                        cursor.seek_to_section(TrackPosition { frame, fraction: 0 });
-                        self.stretch.invalidate();
-                        cursor.lead_in_pending = false;
-                        cursor.next_section = index;
-                        cursor.next_section_looping = None;
-                        cursor.start_section(track.config.sections[index].bars, false);
-                        return (
-                            (!section_count_in_before_start)
-                                .then_some(track.section_count_ins[index]),
-                            Some(SamplerEvent::SectionJumped { index }),
-                        );
-                    }
-                    Err(reason) => {
-                        section_jump_event =
-                            Some(SamplerEvent::SectionJumpSkipped { index, reason });
-                    }
-                }
-            }
-        }
-
         cursor.section = None;
-        if cursor.position.frame >= (track.pcm.len() / track.channels) as i64 {
-            return (None, section_jump_event);
-        }
-        let index = cursor.next_section;
-        let Some(section) = track.config.sections.get(index) else {
-            return (None, section_jump_event);
-        };
+        let section = track.config.sections.get(cursor.next_section)?;
         let looping = cursor
             .next_section_looping
             .take()
             .or_else(|| (!completed).then_some(section_loop).flatten())
             .unwrap_or(false);
         cursor.start_section(section.bars, looping);
-        let count_in = if initial_count_in_complete && index == 0 && !section_count_in_before_start
-        {
-            None
-        } else if section_count_in_before_start {
-            final_bar_count_in(cursor, track)
-        } else {
-            Some(track.section_count_ins[index])
-        };
-        (count_in, section_jump_event)
+        final_bar_count_in(cursor, track)
     }
 
     pub fn next_count_in(&self, section_loop: Option<bool>) -> Option<CountIn> {
@@ -763,7 +747,8 @@ impl TrackPlayer {
     pub fn next_frame(&mut self) -> Option<[f32; 2]> {
         let cursor = self.cursor.as_mut()?;
         let track = track_in_banks(self.bank.as_ref(), &self.additions, cursor.id);
-        let end = track.pcm.len() / track.channels;
+        let pcm = track.pcm.as_ref()?;
+        let end = pcm.len() / track.channels;
         let position = &mut cursor.position;
         if position.frame >= end as i64 {
             self.history.clear();
@@ -835,65 +820,27 @@ fn track_in_banks<'a>(
     unreachable!("track ID must be validated before selection")
 }
 
-fn track_count_in_settings(
-    bank: Option<&TrackBank>,
-    additions: &Option<Box<TrackBankAddition>>,
-    id: TrackId,
-) -> (SectionCountInTiming, bool) {
-    let index = id.0 as usize;
-    if let Some(bank) = bank {
-        if index < bank.tracks.len() {
-            return (
-                bank.section_count_in_timing,
-                bank.loop_count_in_on_final_bar,
-            );
-        }
-    }
-    let mut addition = additions.as_deref();
-    while let Some(current) = addition {
-        if index
-            .checked_sub(current.offset)
-            .is_some_and(|local| local < current.bank.tracks.len())
-        {
-            return (
-                current.bank.section_count_in_timing,
-                current.bank.loop_count_in_on_final_bar,
-            );
-        }
-        addition = current.next.as_deref();
-    }
-    unreachable!("track ID must be validated before selection")
-}
-
 fn final_bar_count_in(cursor: &TrackCursor, track: &Track) -> Option<CountIn> {
     let current = cursor.section.as_ref()?;
     if current.bars_remaining != 0 {
         return None;
     }
     if current.looping {
-        return cursor
-            .loop_count_in_on_final_bar
-            .then(|| track.section_count_ins[cursor.next_section - 1]);
+        return Some(track.section_count_ins[cursor.next_section - 1]);
     }
-    if cursor.section_count_in_before_start {
-        if let Some(count_in) = cursor
-            .jump_next
-            .and_then(|index| track.section_count_ins.get(index).copied())
-        {
-            return Some(count_in);
-        }
-        return track.section_count_ins.get(cursor.next_section).copied();
-    }
-    None
+    track.section_count_ins.get(cursor.next_section).copied()
 }
 
 fn opening_count_in(cursor: &TrackCursor, track: &Track) -> Option<CountIn> {
-    cursor
-        .deferred_count_in
-        .or_else(|| track.section_count_ins.first().copied())
-        .or(cursor
-            .section_count_in_before_start
-            .then_some(CountIn::Plain))
+    cursor.deferred_count_in.or_else(|| {
+        (!cursor.manual_count_in_pending).then(|| {
+            track
+                .section_count_ins
+                .first()
+                .copied()
+                .unwrap_or(CountIn::Plain)
+        })
+    })
 }
 
 fn peek_count_in_at_downbeat(
@@ -907,16 +854,10 @@ fn peek_count_in_at_downbeat(
             .flatten();
     }
 
-    let section_count_in_before_start = cursor.section_count_in_before_start;
-    let loop_count_in_on_final_bar = cursor.loop_count_in_on_final_bar;
-    let mut completed = false;
     if let Some(current) = &mut cursor.section {
         let has_next_section = cursor.next_section < track.config.sections.len();
         let next_section_count_in = current.next_section_count_in
-            || (section_count_in_before_start
-                && !current.looping
-                && current.bars_remaining == 1
-                && has_next_section);
+            || (!current.looping && current.bars_remaining == 1 && has_next_section);
         if let Some(enabled) = section_loop {
             if next_section_count_in {
                 cursor.next_section_looping = Some(enabled);
@@ -926,51 +867,22 @@ fn peek_count_in_at_downbeat(
         }
         if current.bars_remaining > 0 {
             current.bars_remaining -= 1;
-            current.next_section_count_in = section_count_in_before_start
-                && !current.looping
-                && current.bars_remaining == 0
-                && has_next_section;
+            current.next_section_count_in =
+                !current.looping && current.bars_remaining == 0 && has_next_section;
             return final_bar_count_in(cursor, track);
         }
         if current.looping {
             let index = cursor.next_section - 1;
             current.bars_remaining = track.config.sections[index].bars - 1;
-            return if loop_count_in_on_final_bar {
-                final_bar_count_in(cursor, track)
-            } else {
-                Some(track.section_count_ins[index])
-            };
-        }
-        completed = true;
-    }
-
-    if completed {
-        cursor.section = None;
-        if let Some(index) = cursor.jump_next.take() {
-            let section = track.config.sections.get(index)?;
-            cursor.next_section = index;
-            cursor.next_section_looping = None;
-            cursor.start_section(section.bars, false);
-            return (!section_count_in_before_start).then_some(track.section_count_ins[index]);
+            return final_bar_count_in(cursor, track);
         }
     }
 
-    if cursor.position.frame >= (track.pcm.len() / track.channels) as i64 {
-        return None;
-    }
     let index = cursor.next_section;
     let section = track.config.sections.get(index)?;
     let looping = cursor.next_section_looping.take().unwrap_or(false);
     cursor.start_section(section.bars, looping);
-    let initial_count_in_complete = cursor.initial_count_in_complete;
-    cursor.initial_count_in_complete = false;
-    if initial_count_in_complete && index == 0 && !section_count_in_before_start {
-        None
-    } else if section_count_in_before_start {
-        final_bar_count_in(cursor, track)
-    } else {
-        Some(track.section_count_ins[index])
-    }
+    final_bar_count_in(cursor, track)
 }
 
 fn prepare_section_count_ins(bank: &mut TrackBank, cue_matcher: Option<&super::cue::CueMatcher>) {

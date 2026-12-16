@@ -108,6 +108,41 @@ impl CueBank {
         self.ids.get(id).copied()
     }
 
+    pub(super) fn count_in_ids(&self) -> [Option<CueId>; 6] {
+        ["one", "two", "three", "four", "five", "six"].map(|number| {
+            self.cues
+                .iter()
+                .find(|(config, _)| normalize(&config.id) == number)
+                .and_then(|(config, _)| self.id(&config.id))
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn append_bank(&mut self, bank: Self) -> io::Result<()> {
+        let total = self
+            .cues
+            .len()
+            .checked_add(bank.cues.len())
+            .filter(|&count| count > 0 && u32::try_from(count - 1).is_ok())
+            .ok_or_else(|| invalid("too many cues"))?;
+        let mut names = std::collections::HashSet::new();
+        for (config, _) in &bank.cues {
+            if self.ids.contains_key(&config.id) || !names.insert(&config.id) {
+                return Err(invalid(format!("duplicate cue ID {}", config.id)));
+            }
+        }
+        self.cues
+            .try_reserve(total - self.cues.len())
+            .map_err(io::Error::other)?;
+        self.ids.reserve(bank.cues.len());
+        for (config, sample) in bank.cues {
+            let id = CueId(u32::try_from(self.cues.len()).map_err(|_| invalid("too many cues"))?);
+            self.ids.insert(config.id.clone(), id);
+            self.cues.push((config, sample));
+        }
+        Ok(())
+    }
+
     pub fn matcher(&self) -> CueMatcher {
         CueMatcher(
             self.configs()

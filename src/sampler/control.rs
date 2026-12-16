@@ -1,11 +1,12 @@
 use super::rt_queue::RtQueue;
-use super::scheduled::{PlaybackEvents, TrackStart};
+use super::scheduled::TrackStart;
 use super::status::AtomicSnapshot;
 use super::{
-    CueId, GuideId, Meter, MixerChannel, MixerStatus, Mode, MusicalKey, NextBarChange, PadId,
+    ClickMode, CueId, Meter, MixerChannel, MixerStatus, MusicalKey, NextBarChange, PadId,
     PadPlaybackStatus, PlaybackStatus, SamplerEvent, TonicPadMessage, TrackId, TrackPlaybackStatus,
     TrackSelection,
 };
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -18,7 +19,6 @@ const NO_PENDING_VALUE: u8 = u8::MAX;
 const PAD_COMMAND_CAPACITY: usize = 128;
 const INITIAL_TRACK_CLOSED: u64 = u64::MAX;
 const TOGGLE_TRACK: u64 = 1 << 63;
-const GUIDE_SELECTION_CLEAR: u64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SamplerMessage {
@@ -26,8 +26,7 @@ pub enum SamplerMessage {
     Pause,
     SetBpm(f64),
     SetMeter(Meter),
-    SetMode(Mode),
-    CycleClickMode,
+    SetClickMode(ClickMode),
     SetClickVolume(f32),
     SetMuted(MixerChannel, bool),
     ToggleMute(MixerChannel),
@@ -41,8 +40,6 @@ pub enum SamplerMessage {
     SetKey(MusicalKey),
     TonicPad(TonicPadMessage),
     SetTrack(Option<TrackId>),
-    SetTrackNextBar(Option<TrackId>),
-    SetGuide(Option<GuideId>),
     PlayTrackWithKeyAndBpm {
         track: TrackId,
         key: MusicalKey,
@@ -54,16 +51,11 @@ pub enum SamplerMessage {
     ToggleTrack,
     SetTrackVolume(f32),
     SetSectionLoop(bool),
-    JumpToSectionNextBar(usize),
-    JumpNext(usize),
-    SetBpmNextBar(f64),
-    SetMeterNextBar(Meter),
-    SetModeNextBar(Mode),
-    ApplyNextBar(NextBarChange),
-    CountInNextBar,
-    CountInSectionNextBar(CueId),
+    JumpToSection(usize),
+    ApplyChanges(NextBarChange),
+    CountIn,
+    CountInSection(CueId),
     Stop,
-    StopNextBar,
 }
 
 #[derive(Clone, Copy)]
@@ -129,7 +121,7 @@ impl SamplerMessageQueue {
                 change_pending,
             } => {
                 match message {
-                    SamplerMessage::SetBpm(bpm) | SamplerMessage::SetBpmNextBar(bpm) => {
+                    SamplerMessage::SetBpm(bpm) => {
                         validate_bpm(bpm, None)?;
                     }
                     SamplerMessage::PlayTrackWithKeyAndBpm { bpm, .. } => {
@@ -145,10 +137,10 @@ impl SamplerMessageQueue {
                         }
                         *pad_count += 1;
                     }
-                    SamplerMessage::ApplyNextBar(change) => {
-                        validate_next_bar_change(change, None)?;
+                    SamplerMessage::ApplyChanges(change) => {
+                        validate_change(change, None)?;
                         if *change_pending {
-                            return Err(next_bar_pending());
+                            return Err(change_pending_error());
                         }
                         *change_pending = true;
                     }
@@ -203,24 +195,12 @@ impl SamplerController {
         Ok(self.controls()?.bpm())
     }
 
-    pub fn next_bpm(&self) -> io::Result<Option<f64>> {
-        Ok(self.controls()?.next_bpm())
-    }
-
     pub fn meter(&self) -> io::Result<Meter> {
         Ok(self.controls()?.audio()?.meter())
     }
 
-    pub fn next_meter(&self) -> io::Result<Option<Meter>> {
-        Ok(self.controls()?.audio()?.next_meter())
-    }
-
-    pub fn mode(&self) -> io::Result<Mode> {
-        Ok(self.controls()?.audio()?.mode())
-    }
-
-    pub fn next_mode(&self) -> io::Result<Option<Mode>> {
-        Ok(self.controls()?.audio()?.next_mode())
+    pub fn click_mode(&self) -> io::Result<ClickMode> {
+        Ok(self.controls()?.audio()?.click_mode())
     }
 
     pub fn click_volume(&self) -> io::Result<f32> {
@@ -313,16 +293,8 @@ impl SamplerController {
         Ok(self.controls()?.track_count())
     }
 
-    pub fn guide_count(&self) -> io::Result<usize> {
-        Ok(self.controls()?.guide_count())
-    }
-
     pub fn section_loop_pending(&self) -> io::Result<Option<bool>> {
         Ok(self.controls()?.section_loop_pending())
-    }
-
-    pub fn next_section_jump(&self) -> io::Result<Option<usize>> {
-        Ok(self.controls()?.next_section_jump())
     }
 
     pub fn pending_count_in(&self) -> io::Result<Option<PendingCountIn>> {
@@ -333,8 +305,9 @@ impl SamplerController {
         Ok(self.controls()?.playback_status().track_toggle_pending)
     }
 
-    pub fn stop_next_bar_pending(&self) -> io::Result<bool> {
-        Ok(self.controls()?.stop_next_bar.load(Ordering::Relaxed))
+    pub fn stop_pending(&self) -> io::Result<bool> {
+        let controls = self.controls()?;
+        Ok(controls.stop_pending.load(Ordering::Relaxed) && !controls.is_stopped())
     }
 
     pub fn start(&self) -> io::Result<()> {
@@ -349,36 +322,16 @@ impl SamplerController {
         self.apply(SamplerMessage::Stop)
     }
 
-    pub fn stop_next_bar(&self) -> io::Result<()> {
-        self.apply(SamplerMessage::StopNextBar)
-    }
-
     pub fn set_bpm(&self, bpm: f64) -> io::Result<()> {
         self.apply(SamplerMessage::SetBpm(bpm))
-    }
-
-    pub fn set_bpm_next_bar(&self, bpm: f64) -> io::Result<()> {
-        self.apply(SamplerMessage::SetBpmNextBar(bpm))
     }
 
     pub fn set_meter(&self, meter: Meter) -> io::Result<()> {
         self.apply(SamplerMessage::SetMeter(meter))
     }
 
-    pub fn set_meter_next_bar(&self, meter: Meter) -> io::Result<()> {
-        self.apply(SamplerMessage::SetMeterNextBar(meter))
-    }
-
-    pub fn set_mode(&self, mode: Mode) -> io::Result<()> {
-        self.apply(SamplerMessage::SetMode(mode))
-    }
-
-    pub fn set_mode_next_bar(&self, mode: Mode) -> io::Result<()> {
-        self.apply(SamplerMessage::SetModeNextBar(mode))
-    }
-
-    pub fn cycle_click_mode(&self) -> io::Result<()> {
-        self.apply(SamplerMessage::CycleClickMode)
+    pub fn set_click_mode(&self, click_mode: ClickMode) -> io::Result<()> {
+        self.apply(SamplerMessage::SetClickMode(click_mode))
     }
 
     pub fn set_click_volume(&self, volume: f32) -> io::Result<()> {
@@ -425,13 +378,19 @@ impl SamplerController {
         self.apply(SamplerMessage::SetKey(key))
     }
 
-    pub fn set_pad(&self, pad: PadId) -> io::Result<()> {
-        self.apply(SamplerMessage::TonicPad(TonicPadMessage::SetPad(pad)))
+    pub fn set_pad(&self, pad: Option<String>) -> io::Result<()> {
+        let controls = self.controls()?;
+        let message = match pad {
+            Some(id) => TonicPadMessage::SetPad(controls.pad_id(&id)?),
+            None => TonicPadMessage::Stop,
+        };
+        controls.apply(SamplerMessage::TonicPad(message))
     }
 
-    pub fn set_pad_and_key(&self, pad: PadId, key: MusicalKey) -> io::Result<()> {
-        self.apply(SamplerMessage::TonicPad(TonicPadMessage::SetPadAndKey {
-            pad,
+    pub fn set_pad_and_key(&self, pad: String, key: MusicalKey) -> io::Result<()> {
+        let controls = self.controls()?;
+        controls.apply(SamplerMessage::TonicPad(TonicPadMessage::SetPadAndKey {
+            pad: controls.pad_id(&pad)?,
             key,
         }))
     }
@@ -470,44 +429,38 @@ impl SamplerController {
         self.apply(SamplerMessage::TonicPad(TonicPadMessage::Toggle))
     }
 
-    pub fn next_pad(&self) -> io::Result<()> {
-        self.apply(SamplerMessage::TonicPad(TonicPadMessage::NextPad))
+    pub fn set_track(&self, track: Option<String>) -> io::Result<()> {
+        let controls = self.controls()?;
+        let track = track
+            .as_deref()
+            .map(|id| controls.track_id(id))
+            .transpose()?;
+        controls.apply(SamplerMessage::SetTrack(track))
     }
 
-    pub fn set_track(&self, track: Option<TrackId>) -> io::Result<()> {
-        self.apply(SamplerMessage::SetTrack(track))
-    }
-
-    pub fn set_guide(&self, guide: Option<GuideId>) -> io::Result<()> {
-        self.apply(SamplerMessage::SetGuide(guide))
-    }
-
-    pub fn play_track(&self, track: TrackId) -> io::Result<()> {
+    pub fn play_track(&self, track: String) -> io::Result<()> {
         self.set_track(Some(track))?;
         self.start()
     }
 
     pub fn play_track_with_key_and_bpm(
         &self,
-        track: TrackId,
+        track: String,
         key: MusicalKey,
         bpm: f64,
         meter: Meter,
         audible: bool,
         guide_count_in: bool,
     ) -> io::Result<()> {
-        self.apply(SamplerMessage::PlayTrackWithKeyAndBpm {
-            track,
+        let controls = self.controls()?;
+        controls.apply(SamplerMessage::PlayTrackWithKeyAndBpm {
+            track: controls.track_id(&track)?,
             key,
             bpm,
             meter,
             audible,
             guide_count_in,
         })
-    }
-
-    pub fn set_track_next_bar(&self, track: Option<TrackId>) -> io::Result<()> {
-        self.apply(SamplerMessage::SetTrackNextBar(track))
     }
 
     pub fn toggle_track(&self) -> io::Result<()> {
@@ -526,24 +479,20 @@ impl SamplerController {
         self.set_section_loop(true)
     }
 
-    pub fn jump_to_section_next_bar(&self, index: usize) -> io::Result<()> {
-        self.apply(SamplerMessage::JumpToSectionNextBar(index))
+    pub fn jump_to_section(&self, index: usize) -> io::Result<()> {
+        self.apply(SamplerMessage::JumpToSection(index))
     }
 
-    pub fn jump_next(&self, index: usize) -> io::Result<()> {
-        self.apply(SamplerMessage::JumpNext(index))
+    pub fn apply_changes(&self, change: NextBarChange) -> io::Result<()> {
+        self.apply(SamplerMessage::ApplyChanges(change))
     }
 
-    pub fn apply_next_bar(&self, change: NextBarChange) -> io::Result<()> {
-        self.apply(SamplerMessage::ApplyNextBar(change))
+    pub fn count_in(&self) -> io::Result<()> {
+        self.apply(SamplerMessage::CountIn)
     }
 
-    pub fn count_in_next_bar(&self) -> io::Result<()> {
-        self.apply(SamplerMessage::CountInNextBar)
-    }
-
-    pub fn count_in_section_next_bar(&self, cue: CueId) -> io::Result<()> {
-        self.apply(SamplerMessage::CountInSectionNextBar(cue))
+    pub fn count_in_section(&self, cue: CueId) -> io::Result<()> {
+        self.apply(SamplerMessage::CountInSection(cue))
     }
 
     fn apply(&self, message: SamplerMessage) -> io::Result<()> {
@@ -579,23 +528,21 @@ pub struct Controls {
     next_bpm: AtomicU64,
     next_bar_change: RtQueue<1, 7>,
     next_bar_producers: Mutex<()>,
-    events: Option<Arc<PlaybackEvents>>,
+    events: Mutex<Option<Sender<SamplerEvent>>>,
     audio: Option<AudioControls>,
     pads: Option<PadControls>,
+    pad_ids: Mutex<HashMap<String, PadId>>,
+    track_ids: Mutex<HashMap<String, TrackId>>,
     track_count: AtomicUsize,
-    guide_count: AtomicUsize,
     track_status: AtomicSnapshot<6>,
     key: AtomicU8,
     initial_track: AtomicU64,
     next_track: AtomicU64,
-    next_guide: AtomicU64,
     track_start: RtQueue<1, 6>,
     section_loop: AtomicU8,
     next_section_jump: AtomicUsize,
-    jump_next: AtomicUsize,
     transport: AtomicU8,
-    stop_next_bar: AtomicBool,
-    stop: Sender<()>,
+    stop_pending: AtomicBool,
 }
 
 impl Controls {
@@ -604,75 +551,77 @@ impl Controls {
         audio: Option<AudioControls>,
         pads: Option<PadControls>,
         track_count: usize,
-        guide_count: usize,
-        stop: Sender<()>,
-        events: Option<Arc<PlaybackEvents>>,
+        events: Sender<SamplerEvent>,
     ) -> Self {
         Self {
             bpm: AtomicU64::new(bpm.to_bits()),
             next_bpm: AtomicU64::new(0),
             next_bar_change: RtQueue::new(),
             next_bar_producers: Mutex::new(()),
-            events,
+            events: Mutex::new(Some(events)),
             audio,
             pads,
+            pad_ids: Mutex::new(HashMap::new()),
+            track_ids: Mutex::new(HashMap::new()),
             track_count: AtomicUsize::new(track_count),
-            guide_count: AtomicUsize::new(guide_count),
             track_status: AtomicSnapshot::new(),
             key: AtomicU8::new(NO_PENDING_VALUE),
             initial_track: AtomicU64::new(0),
             next_track: AtomicU64::new(0),
-            next_guide: AtomicU64::new(0),
             track_start: RtQueue::new(),
             section_loop: AtomicU8::new(NO_PENDING_VALUE),
             next_section_jump: AtomicUsize::new(0),
-            jump_next: AtomicUsize::new(0),
             transport: AtomicU8::new(TransportState::Idle as u8),
-            stop_next_bar: AtomicBool::new(false),
-            stop,
+            stop_pending: AtomicBool::new(false),
         }
     }
 
     fn apply(&self, message: SamplerMessage) -> io::Result<()> {
         match message {
-            SamplerMessage::Stop => self.stop(),
+            SamplerMessage::Stop => {
+                self.stop_pending.store(true, Ordering::SeqCst);
+                if self.audio.is_none()
+                    || self.transport.load(Ordering::SeqCst) != TransportState::Playing as u8
+                {
+                    self.stop();
+                }
+            }
             SamplerMessage::Start => self.update_transport(TransportState::Playing)?,
-            SamplerMessage::Pause => self.update_transport(TransportState::Paused)?,
+            SamplerMessage::Pause => {
+                self.update_transport(TransportState::Paused)?;
+                if self.stop_pending.load(Ordering::SeqCst) {
+                    self.stop();
+                }
+            }
             _ if self.is_stopped() => return Err(stopped_error()),
-            SamplerMessage::StopNextBar => self.stop_next_bar.store(true, Ordering::Relaxed),
-            SamplerMessage::ApplyNextBar(change) => self.queue_next_bar_change(change)?,
-            SamplerMessage::CountInNextBar => {
+            SamplerMessage::ApplyChanges(change) => self.queue_change(change)?,
+            SamplerMessage::CountIn => {
                 self.audio()?.queue_count_in(CountIn::Plain)?;
             }
-            SamplerMessage::CountInSectionNextBar(cue) => {
+            SamplerMessage::CountInSection(cue) => {
                 self.audio()?.queue_count_in(CountIn::Section(cue))?;
             }
-            SamplerMessage::SetBpm(bpm) | SamplerMessage::SetBpmNextBar(bpm) => {
+            SamplerMessage::SetBpm(bpm) => {
                 validate_bpm(bpm, self.audio.as_ref().map(|audio| audio.sample_rate))?;
-                let target = match message {
-                    SamplerMessage::SetBpmNextBar(_) => &self.next_bpm,
-                    _ => &self.bpm,
+                let target = if self.audio.is_some() {
+                    &self.next_bpm
+                } else {
+                    &self.bpm
                 };
                 target.store(bpm.to_bits(), Ordering::Relaxed);
             }
             SamplerMessage::SetMeter(meter) => {
-                self.audio()?.meter.store(meter as u8, Ordering::Relaxed);
-            }
-            SamplerMessage::SetMeterNextBar(meter) => {
                 self.audio()?
                     .next_meter
                     .store(meter as u8, Ordering::Relaxed);
             }
-            SamplerMessage::SetMode(mode) | SamplerMessage::SetModeNextBar(mode) => {
+            SamplerMessage::SetClickMode(click_mode) => {
                 let audio = self.audio()?;
-                audio.validate_mode(mode)?;
-                let target = match message {
-                    SamplerMessage::SetModeNextBar(_) => &audio.next_mode,
-                    _ => &audio.mode,
-                };
-                target.store(mode as u8, Ordering::Relaxed);
+                audio.validate_click_mode(click_mode)?;
+                audio
+                    .next_click_mode
+                    .store(click_mode as u8, Ordering::Relaxed);
             }
-            SamplerMessage::CycleClickMode => self.audio()?.cycle_mode(),
             SamplerMessage::StartGuide | SamplerMessage::StopGuide => {
                 self.audio()?.set_muted(
                     MixerChannel::Guide,
@@ -732,36 +681,20 @@ impl Controls {
                 self.section_loop
                     .store(u8::from(enabled), Ordering::Relaxed);
             }
-            SamplerMessage::JumpToSectionNextBar(index) => {
+            SamplerMessage::JumpToSection(index) => {
                 self.require_section_bank()?;
                 let pending = index.checked_add(1).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "section index is too large")
                 })?;
                 self.next_section_jump.store(pending, Ordering::Relaxed);
             }
-            SamplerMessage::JumpNext(index) => {
-                self.require_section_bank()?;
-                let pending = index.checked_add(1).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "section index is too large")
-                })?;
-                self.jump_next.store(pending, Ordering::Relaxed);
-            }
-            SamplerMessage::SetTrack(track) | SamplerMessage::SetTrackNextBar(track) => {
+            SamplerMessage::SetTrack(track) => {
                 self.validate_track_selection(track)?;
                 let selection = track.map_or(1, |id| u64::from(id.0) + 2);
-                if matches!(message, SamplerMessage::SetTrack(_))
-                    && self.queue_initial_track(|_| selection)
-                {
+                if self.queue_initial_track(|_| selection) {
                     return Ok(());
                 }
                 self.next_track.store(selection, Ordering::Relaxed);
-            }
-            SamplerMessage::SetGuide(guide) => {
-                self.validate_guide_selection(guide)?;
-                self.next_guide.store(
-                    guide.map_or(GUIDE_SELECTION_CLEAR, |id| u64::from(id.0) + 2),
-                    Ordering::Relaxed,
-                );
             }
             SamplerMessage::PlayTrackWithKeyAndBpm {
                 track,
@@ -774,7 +707,7 @@ impl Controls {
                 self.validate_track_selection(Some(track))?;
                 validate_bpm(bpm, self.audio.as_ref().map(|audio| audio.sample_rate))?;
                 if self.next_bar_change.is_full() || self.track_start.is_full() {
-                    return Err(next_bar_pending());
+                    return Err(change_pending_error());
                 }
                 self.audio()?.set_muted(MixerChannel::Track, true);
                 self.select_key(key);
@@ -795,7 +728,7 @@ impl Controls {
                     }
                     .encode(),
                 ) {
-                    return Err(next_bar_pending());
+                    return Err(change_pending_error());
                 }
                 self.update_transport(TransportState::Playing)?;
             }
@@ -809,13 +742,13 @@ impl Controls {
         Ok(())
     }
 
-    fn queue_next_bar_change(&self, change: NextBarChange) -> io::Result<()> {
-        validate_next_bar_change(change, self.audio.as_ref().map(|audio| audio.sample_rate))?;
+    fn queue_change(&self, change: NextBarChange) -> io::Result<()> {
+        validate_change(change, self.audio.as_ref().map(|audio| audio.sample_rate))?;
         if change.meter.is_some() {
             self.audio()?;
         }
-        if let Some(mode) = change.mode {
-            self.audio()?.validate_mode(mode)?;
+        if let Some(click_mode) = change.click_mode {
+            self.audio()?.validate_click_mode(click_mode)?;
         }
         if let Some(selection) = change.track {
             self.validate_track_selection(selection.track())?;
@@ -828,43 +761,46 @@ impl Controls {
             .lock()
             .map_err(|_| io::Error::other("next-bar command queue poisoned"))?;
         if !self.next_bar_change.push(change.encode()) {
-            return Err(next_bar_pending());
+            return Err(change_pending_error());
         }
         Ok(())
     }
 
     fn update_transport(&self, target: TransportState) -> io::Result<()> {
-        let mut state = self.transport.load(Ordering::Acquire);
-        loop {
-            if state == TransportState::Stopped as u8 {
-                return Err(stopped_error());
-            }
-            if state == target as u8
-                || (state == TransportState::Idle as u8 && matches!(target, TransportState::Paused))
-            {
-                return Ok(());
-            }
-            match self.transport.compare_exchange_weak(
-                state,
-                target as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(());
-                }
-                Err(current) => state = current,
-            }
+        let events = self
+            .events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let state = self.transport.load(Ordering::Acquire);
+        if state == TransportState::Stopped as u8 {
+            return Err(stopped_error());
         }
+        if state == target as u8
+            || (state == TransportState::Idle as u8 && matches!(target, TransportState::Paused))
+        {
+            return Ok(());
+        }
+        self.transport.store(target as u8, Ordering::SeqCst);
+        if let Some(events) = events.as_ref() {
+            let event = match target {
+                TransportState::Playing => SamplerEvent::Playing,
+                TransportState::Paused => SamplerEvent::Paused,
+                _ => unreachable!("invalid transport transition"),
+            };
+            let _ = events.send(event);
+        }
+        Ok(())
     }
 
     pub fn stop(&self) {
-        if self
-            .transport
-            .swap(TransportState::Stopped as u8, Ordering::AcqRel)
-            != TransportState::Stopped as u8
-        {
-            let _ = self.stop.send(());
+        let mut events = self
+            .events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.transport
+            .store(TransportState::Stopped as u8, Ordering::SeqCst);
+        if let Some(events) = events.take() {
+            let _ = events.send(SamplerEvent::Stopped);
         }
     }
 
@@ -918,20 +854,13 @@ impl Controls {
         }
     }
 
-    fn next_bpm(&self) -> Option<f64> {
-        match self.next_bpm.load(Ordering::Relaxed) {
-            0 => None,
-            value => Some(f64::from_bits(value)),
-        }
-    }
-
     pub fn publish_track_status(&self, track: Option<TrackPlaybackStatus>) {
         self.track_status
             .publish(track.map_or([0; 6], TrackPlaybackStatus::encode));
     }
 
-    pub fn prepare_bar(&self) -> bool {
-        if self.stop_next_bar.load(Ordering::Relaxed) || self.is_stopped() {
+    pub fn prepare_bar(&self, started: bool) -> bool {
+        if self.is_stopped() || (started && self.stop_pending.load(Ordering::Relaxed)) {
             return false;
         }
         let next_bpm = self.next_bpm.swap(0, Ordering::Relaxed);
@@ -944,11 +873,11 @@ impl Controls {
         true
     }
 
-    pub fn take_next_bar_change(&self) -> Option<NextBarChange> {
+    pub fn take_change(&self) -> Option<NextBarChange> {
         self.next_bar_change.pop().map(NextBarChange::decode)
     }
 
-    pub fn apply_next_bar_settings(&self, change: NextBarChange) {
+    pub fn apply_change_settings(&self, change: NextBarChange) {
         if let Some(bpm) = change.bpm {
             self.bpm.store(bpm.to_bits(), Ordering::Relaxed);
         }
@@ -956,15 +885,19 @@ impl Controls {
             if let Some(meter) = change.meter {
                 audio.meter.store(meter as u8, Ordering::Relaxed);
             }
-            if let Some(mode) = change.mode {
-                audio.mode.store(mode as u8, Ordering::Relaxed);
+            if let Some(click_mode) = change.click_mode {
+                audio.click_mode.store(click_mode as u8, Ordering::Relaxed);
             }
         }
     }
 
     pub fn emit(&self, event: SamplerEvent) {
-        if let Some(events) = &self.events {
-            events.push(event);
+        let events = self
+            .events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(events) = events.as_ref() {
+            let _ = events.send(event);
         }
     }
 
@@ -1008,12 +941,6 @@ impl Controls {
         }
     }
 
-    fn next_section_jump(&self) -> Option<usize> {
-        self.next_section_jump
-            .load(Ordering::Relaxed)
-            .checked_sub(1)
-    }
-
     fn require_track_bank(&self) -> io::Result<()> {
         if self.track_count.load(Ordering::Acquire) == 0 {
             return Err(io::Error::new(
@@ -1025,22 +952,10 @@ impl Controls {
     }
 
     fn require_section_bank(&self) -> io::Result<()> {
-        if self.track_count.load(Ordering::Acquire) == 0
-            && self.guide_count.load(Ordering::Acquire) == 0
-        {
+        if self.track_count.load(Ordering::Acquire) == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "no track or guide bank configured",
-            ));
-        }
-        Ok(())
-    }
-
-    fn validate_guide_selection(&self, guide: Option<GuideId>) -> io::Result<()> {
-        if guide.is_some_and(|id| id.0 as usize >= self.guide_count.load(Ordering::Acquire)) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unknown guide ID",
+                "no track bank configured",
             ));
         }
         Ok(())
@@ -1057,24 +972,63 @@ impl Controls {
         Ok(())
     }
 
+    pub fn track_id(&self, id: &str) -> io::Result<TrackId> {
+        self.track_ids
+            .lock()
+            .map_err(|_| io::Error::other("track ID registry poisoned"))?
+            .get(id)
+            .copied()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown track ID"))
+    }
+
+    pub fn pad_id(&self, id: &str) -> io::Result<PadId> {
+        self.pad_ids
+            .lock()
+            .map_err(|_| io::Error::other("pad ID registry poisoned"))?
+            .get(id)
+            .copied()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown pad ID"))
+    }
+
+    pub fn add_track_ids(
+        &self,
+        ids: impl IntoIterator<Item = (String, TrackId)>,
+    ) -> io::Result<()> {
+        let ids = ids.into_iter().collect::<Vec<_>>();
+        let mut registry = self
+            .track_ids
+            .lock()
+            .map_err(|_| io::Error::other("track ID registry poisoned"))?;
+        if ids.iter().any(|(id, _)| registry.contains_key(id)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "duplicate track ID",
+            ));
+        }
+        registry.try_reserve(ids.len()).map_err(io::Error::other)?;
+        registry.extend(ids);
+        Ok(())
+    }
+
+    pub fn add_pad_ids(&self, ids: impl IntoIterator<Item = (String, PadId)>) -> io::Result<()> {
+        let ids = ids.into_iter().collect::<Vec<_>>();
+        let mut registry = self
+            .pad_ids
+            .lock()
+            .map_err(|_| io::Error::other("pad ID registry poisoned"))?;
+        if ids.iter().any(|(id, _)| registry.contains_key(id)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "duplicate pad ID",
+            ));
+        }
+        registry.try_reserve(ids.len()).map_err(io::Error::other)?;
+        registry.extend(ids);
+        Ok(())
+    }
+
     pub fn set_track_count(&self, count: usize) {
         self.track_count.store(count, Ordering::Release);
-    }
-
-    pub fn set_guide_count(&self, count: usize) {
-        self.guide_count.store(count, Ordering::Release);
-    }
-
-    pub fn guide_count(&self) -> usize {
-        self.guide_count.load(Ordering::Acquire)
-    }
-
-    pub fn pending_guide_selection(&self) -> Option<Option<GuideId>> {
-        decode_guide_selection(self.next_guide.load(Ordering::Relaxed))
-    }
-
-    pub fn take_guide_selection(&self) -> Option<Option<GuideId>> {
-        decode_guide_selection(self.next_guide.swap(0, Ordering::Relaxed))
     }
 
     pub fn take_section_loop(&self) -> Option<bool> {
@@ -1088,10 +1042,6 @@ impl Controls {
         self.next_section_jump
             .swap(0, Ordering::Relaxed)
             .checked_sub(1)
-    }
-
-    pub fn take_jump_next(&self) -> Option<usize> {
-        self.jump_next.swap(0, Ordering::Relaxed).checked_sub(1)
     }
 
     fn queue_initial_track(&self, update: impl Fn(u64) -> u64) -> bool {
@@ -1146,14 +1096,6 @@ fn decode_track_selection(value: u64) -> Option<TrackSelection> {
         0 => None,
         1 => Some(TrackSelection::Clear),
         value => Some(TrackSelection::Select(TrackId((value - 2) as u32))),
-    }
-}
-
-fn decode_guide_selection(value: u64) -> Option<Option<GuideId>> {
-    match value {
-        0 => None,
-        GUIDE_SELECTION_CLEAR => Some(None),
-        value => Some(Some(GuideId((value - 2) as u32))),
     }
 }
 
@@ -1242,7 +1184,7 @@ pub struct AudioControls {
     has_hard_sample: AtomicBool,
     has_soft_sample: AtomicBool,
     meter: AtomicU8,
-    mode: AtomicU8,
+    click_mode: AtomicU8,
     click_volume: AtomicU32,
     muted_channels: AtomicU8,
     guide_volume: AtomicU32,
@@ -1251,9 +1193,9 @@ pub struct AudioControls {
     guide_writer: AtomicUsize,
     track_writer: AtomicUsize,
     next_meter: AtomicU8,
-    next_mode: AtomicU8,
+    next_click_mode: AtomicU8,
     cue_count: AtomicUsize,
-    count_in_next_bar: AtomicU64,
+    count_in: AtomicU64,
 }
 
 impl AudioControls {
@@ -1261,7 +1203,7 @@ impl AudioControls {
         sample_rate: u32,
         writer_count: usize,
         meter: Meter,
-        mode: Mode,
+        click_mode: ClickMode,
         has_hard_sample: bool,
         has_soft_sample: bool,
         cue_count: usize,
@@ -1272,7 +1214,7 @@ impl AudioControls {
             has_hard_sample: AtomicBool::new(has_hard_sample),
             has_soft_sample: AtomicBool::new(has_soft_sample),
             meter: AtomicU8::new(meter as u8),
-            mode: AtomicU8::new(mode as u8),
+            click_mode: AtomicU8::new(click_mode as u8),
             click_volume: AtomicU32::new(1.0_f32.to_bits()),
             muted_channels: AtomicU8::new(0),
             guide_volume: AtomicU32::new(1.0_f32.to_bits()),
@@ -1281,18 +1223,18 @@ impl AudioControls {
             guide_writer: AtomicUsize::new(0),
             track_writer: AtomicUsize::new(0),
             next_meter: AtomicU8::new(NO_PENDING_VALUE),
-            next_mode: AtomicU8::new(NO_PENDING_VALUE),
+            next_click_mode: AtomicU8::new(NO_PENDING_VALUE),
             cue_count: AtomicUsize::new(cue_count),
-            count_in_next_bar: AtomicU64::new(0),
+            count_in: AtomicU64::new(0),
         };
-        audio.validate_mode(mode)?;
+        audio.validate_click_mode(click_mode)?;
         Ok(audio)
     }
 
     fn begin_bar(&self) {
         for (next, current) in [
             (&self.next_meter, &self.meter),
-            (&self.next_mode, &self.mode),
+            (&self.next_click_mode, &self.click_mode),
         ] {
             let value = next.swap(NO_PENDING_VALUE, Ordering::Relaxed);
             if value != NO_PENDING_VALUE {
@@ -1301,8 +1243,8 @@ impl AudioControls {
         }
     }
 
-    fn validate_mode(&self, mode: Mode) -> io::Result<()> {
-        if self.supports_mode(mode) {
+    fn validate_click_mode(&self, click_mode: ClickMode) -> io::Result<()> {
+        if self.supports_click_mode(click_mode) {
             Ok(())
         } else {
             Err(io::Error::new(
@@ -1312,69 +1254,36 @@ impl AudioControls {
         }
     }
 
-    fn supports_mode(&self, mode: Mode) -> bool {
+    fn supports_click_mode(&self, click_mode: ClickMode) -> bool {
         Self::supports_samples(
-            mode,
+            click_mode,
             self.has_hard_sample.load(Ordering::Relaxed),
             self.has_soft_sample.load(Ordering::Relaxed),
         )
     }
 
-    fn supports_samples(mode: Mode, has_hard_sample: bool, has_soft_sample: bool) -> bool {
+    fn supports_samples(
+        click_mode: ClickMode,
+        has_hard_sample: bool,
+        has_soft_sample: bool,
+    ) -> bool {
         match (has_hard_sample, has_soft_sample) {
-            (true, false) => mode == Mode::Hard,
-            (false, true) => mode == Mode::Soft,
+            (true, false) => click_mode == ClickMode::Hard,
+            (false, true) => click_mode == ClickMode::Soft,
             _ => true,
         }
     }
 
-    pub fn validate_sample_presence(
-        &self,
-        has_hard_sample: bool,
-        has_soft_sample: bool,
-    ) -> io::Result<()> {
-        let mode = self.mode();
-        if Self::supports_samples(mode, has_hard_sample, has_soft_sample) {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the selected click mode requires available click samples",
-            ))
-        }
+    pub fn set_hard_sample_presence(&self, has_sample: bool) {
+        self.has_hard_sample.store(has_sample, Ordering::Relaxed);
     }
 
-    pub fn set_sample_presence(&self, has_hard_sample: bool, has_soft_sample: bool) {
-        self.has_hard_sample
-            .store(has_hard_sample, Ordering::Relaxed);
-        self.has_soft_sample
-            .store(has_soft_sample, Ordering::Relaxed);
+    pub fn set_soft_sample_presence(&self, has_sample: bool) {
+        self.has_soft_sample.store(has_sample, Ordering::Relaxed);
     }
 
     pub fn set_cue_count(&self, cue_count: usize) {
         self.cue_count.store(cue_count, Ordering::Relaxed);
-    }
-
-    fn cycle_mode(&self) {
-        let modes = [Mode::Soft, Mode::Hard, Mode::Weighted];
-        let mut current = self.mode.load(Ordering::Relaxed);
-        loop {
-            let Some(next) = (1..=modes.len())
-                .map(|step| modes[(usize::from(current) + step) % modes.len()])
-                .find(|&mode| self.supports_mode(mode))
-            else {
-                return;
-            };
-            match self.mode.compare_exchange_weak(
-                current,
-                next as u8,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return,
-                Err(actual) => current = actual,
-            }
-        }
     }
 
     pub fn meter(&self) -> Meter {
@@ -1384,25 +1293,8 @@ impl AudioControls {
         }
     }
 
-    fn next_meter(&self) -> Option<Meter> {
-        match self.next_meter.load(Ordering::Relaxed) {
-            NO_PENDING_VALUE => None,
-            value if value == Meter::SixEight as u8 => Some(Meter::SixEight),
-            _ => Some(Meter::FourFourEighths),
-        }
-    }
-
-    fn next_mode(&self) -> Option<Mode> {
-        match self.next_mode.load(Ordering::Relaxed) {
-            NO_PENDING_VALUE => None,
-            value if value == Mode::Soft as u8 => Some(Mode::Soft),
-            value if value == Mode::Hard as u8 => Some(Mode::Hard),
-            _ => Some(Mode::Weighted),
-        }
-    }
-
     pub fn pending_count_in(&self) -> Option<PendingCountIn> {
-        match self.count_in_next_bar.load(Ordering::Relaxed) {
+        match self.count_in.load(Ordering::Relaxed) {
             0 => None,
             1 => Some(PendingCountIn::Plain),
             pending => Some(PendingCountIn::Section(CueId((pending - 2) as u32))),
@@ -1447,12 +1339,12 @@ impl AudioControls {
             }
             CountIn::Section(id) => u64::from(id.0) + 2,
         };
-        self.count_in_next_bar.store(pending, Ordering::Relaxed);
+        self.count_in.store(pending, Ordering::Relaxed);
         Ok(())
     }
 
     pub fn take_count_in(&self) -> Option<CountIn> {
-        match self.count_in_next_bar.swap(0, Ordering::Relaxed) {
+        match self.count_in.swap(0, Ordering::Relaxed) {
             0 => None,
             1 => Some(CountIn::Plain),
             pending => Some(CountIn::Section(CueId((pending - 2) as u32))),
@@ -1503,7 +1395,7 @@ impl AudioControls {
         let muted_channels = self.muted_channels.load(Ordering::Relaxed);
         MixerStatus {
             meter: self.meter(),
-            mode: self.mode(),
+            click_mode: self.click_mode(),
             click_volume: f32::from_bits(self.click_volume.load(Ordering::Relaxed)),
             guide_enabled: muted_channels & MixerChannel::Guide.mask() == 0,
             guide_volume: f32::from_bits(self.guide_volume.load(Ordering::Relaxed)),
@@ -1520,23 +1412,23 @@ impl AudioControls {
         ]
     }
 
-    pub fn mode(&self) -> Mode {
-        match self.mode.load(Ordering::Relaxed) {
-            value if value == Mode::Soft as u8 => Mode::Soft,
-            value if value == Mode::Hard as u8 => Mode::Hard,
-            _ => Mode::Weighted,
+    pub fn click_mode(&self) -> ClickMode {
+        match self.click_mode.load(Ordering::Relaxed) {
+            value if value == ClickMode::Soft as u8 => ClickMode::Soft,
+            value if value == ClickMode::Hard as u8 => ClickMode::Hard,
+            _ => ClickMode::Weighted,
         }
     }
 }
 
-fn next_bar_pending() -> io::Error {
+fn change_pending_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::WouldBlock,
         "a coordinated next-bar change is already pending",
     )
 }
 
-fn validate_next_bar_change(change: NextBarChange, sample_rate: Option<u32>) -> io::Result<()> {
+fn validate_change(change: NextBarChange, sample_rate: Option<u32>) -> io::Result<()> {
     if let Some(bpm) = change.bpm {
         validate_bpm(bpm, sample_rate)?;
     }

@@ -7,8 +7,6 @@ use std::io::Write;
 use std::io::{self, Cursor};
 #[cfg(any(feature = "sampler", feature = "bin", feature = "audio-reader"))]
 use std::path::Path;
-#[cfg(feature = "sampler")]
-use std::sync::LazyLock;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -23,38 +21,9 @@ const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
 
 #[cfg(feature = "sampler")]
-pub static DEFAULT_SAMPLE_PACK: LazyLock<SamplePack> = LazyLock::new(SamplePack::default);
-
-#[cfg(feature = "sampler")]
 #[derive(Clone, Debug)]
 pub struct Sample {
     samples: Vec<f32>,
-}
-
-#[cfg(feature = "sampler")]
-#[derive(Clone, Debug)]
-pub struct SamplePack {
-    pub click_hard: Sample,
-    pub click_soft: Sample,
-    pub guide_count_one: Sample,
-    pub guide_count_two: Sample,
-    pub guide_count_three: Sample,
-    pub guide_count_four: Sample,
-}
-
-#[cfg(feature = "sampler")]
-impl Default for SamplePack {
-    fn default() -> Self {
-        let empty = Sample::from_samples(Vec::new()).expect("empty sample is valid");
-        Self {
-            click_hard: empty.clone(),
-            click_soft: empty.clone(),
-            guide_count_one: empty.clone(),
-            guide_count_two: empty.clone(),
-            guide_count_three: empty.clone(),
-            guide_count_four: empty,
-        }
-    }
 }
 
 #[cfg(feature = "sampler")]

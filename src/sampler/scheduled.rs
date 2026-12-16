@@ -1,14 +1,12 @@
-use super::rt_queue::RtQueue;
-use super::{Meter, Mode, MusicalKey, TrackId};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use super::{ClickMode, Meter, MusicalKey, TrackId};
+use std::sync::mpsc::Receiver;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NextBarChange {
     pub id: u64,
     pub bpm: Option<f64>,
     pub meter: Option<Meter>,
-    pub mode: Option<Mode>,
+    pub click_mode: Option<ClickMode>,
     pub track: Option<TrackSelection>,
     pub section: Option<SectionJump>,
 }
@@ -82,6 +80,12 @@ pub enum SectionJumpError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SamplerEvent {
+    Playing,
+    Paused,
+    Stopped,
+    SectionChanged {
+        section: Option<(TrackId, usize)>,
+    },
     NextBarApplied {
         id: u64,
     },
@@ -98,33 +102,7 @@ pub enum SamplerEvent {
     },
 }
 
-pub struct SamplerEventReceiver {
-    pub events: Arc<PlaybackEvents>,
-}
-
-impl SamplerEventReceiver {
-    pub fn try_recv(&mut self) -> Option<SamplerEvent> {
-        self.events.queue.pop().map(SamplerEvent::decode)
-    }
-
-    pub fn take_dropped_count(&mut self) -> usize {
-        self.events.dropped.swap(0, Ordering::Relaxed)
-    }
-}
-
-#[derive(Default)]
-pub struct PlaybackEvents {
-    queue: RtQueue<128, 3>,
-    dropped: AtomicUsize,
-}
-
-impl PlaybackEvents {
-    pub fn push(&self, event: SamplerEvent) {
-        if !self.queue.push(event.encode()) {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
+pub type SamplerEventReceiver = Receiver<SamplerEvent>;
 
 impl NextBarChange {
     pub fn encode(self) -> [u64; 7] {
@@ -137,7 +115,8 @@ impl NextBarChange {
             self.id,
             self.bpm.map_or(0, f64::to_bits),
             self.meter.map_or(0, |meter| meter as u64 + 1),
-            self.mode.map_or(0, |mode| mode as u64 + 1),
+            self.click_mode
+                .map_or(0, |click_mode| click_mode as u64 + 1),
             track,
             self.section.map_or(0, |section| section.index as u64),
             self.section
@@ -145,7 +124,7 @@ impl NextBarChange {
         ]
     }
 
-    pub fn decode([id, bpm, meter, mode, track, section, looping]: [u64; 7]) -> Self {
+    pub fn decode([id, bpm, meter, click_mode, track, section, looping]: [u64; 7]) -> Self {
         Self {
             id,
             bpm: (bpm != 0).then_some(f64::from_bits(bpm)),
@@ -154,10 +133,10 @@ impl NextBarChange {
                 2 => Some(Meter::SixEight),
                 _ => None,
             },
-            mode: match mode {
-                1 => Some(Mode::Soft),
-                2 => Some(Mode::Hard),
-                3 => Some(Mode::Weighted),
+            click_mode: match click_mode {
+                1 => Some(ClickMode::Soft),
+                2 => Some(ClickMode::Hard),
+                3 => Some(ClickMode::Weighted),
                 _ => None,
             },
             track: match track {
@@ -169,37 +148,6 @@ impl NextBarChange {
                 index: section as usize,
                 looping: looping == 2,
             }),
-        }
-    }
-}
-
-impl SamplerEvent {
-    fn encode(self) -> [u64; 3] {
-        match self {
-            Self::NextBarApplied { id } => [0, id, 0],
-            Self::NextBarSkipped { id, reason } => [1, id, reason as u64],
-            Self::SectionJumped { index } => [2, index as u64, 0],
-            Self::SectionJumpSkipped { index, reason } => [3, index as u64, reason as u64],
-        }
-    }
-
-    fn decode([kind, value, reason]: [u64; 3]) -> Self {
-        let reason = match reason {
-            0 => SectionJumpError::NoTrack,
-            1 => SectionJumpError::UnknownSection,
-            2 => SectionJumpError::UnplayableSection,
-            _ => SectionJumpError::Superseded,
-        };
-        match kind {
-            0 => Self::NextBarApplied { id: value },
-            1 => Self::NextBarSkipped { id: value, reason },
-            2 => Self::SectionJumped {
-                index: value as usize,
-            },
-            _ => Self::SectionJumpSkipped {
-                index: value as usize,
-                reason,
-            },
         }
     }
 }

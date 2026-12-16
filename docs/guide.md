@@ -17,29 +17,30 @@ This guide covers the library API. Build an application around
 ## Start a sampler
 
 ```rust,no_run
-use samplerlib::sample::{Sample, SamplePack};
+use samplerlib::sample::Sample;
 use samplerlib::sampler::{Meter, PlaybackError, Sampler};
 
 fn main() -> Result<(), PlaybackError> {
-    let sampler = Sampler::new()?;
-    sampler.set_sample_pack(SamplePack {
-        click_hard: Sample::load_from_wave("hard.wav")?,
-        click_soft: Sample::load_from_wave("soft.wav")?,
-        ..SamplePack::default()
-    })?;
+    let mut sampler = Sampler::new()?;
+    let events = sampler.listen().ok_or("sampler is already being listened to")?;
+    sampler.register_click_hard(Sample::load_from_wave("hard.wav")?)?;
+    sampler.register_click_soft(Sample::load_from_wave("soft.wav")?)?;
     let controller = sampler.get_controller();
     controller.set_bpm(96.0)?;
     controller.set_meter(Meter::SixEight)?;
     controller.start()?;
     std::thread::sleep(std::time::Duration::from_secs(5));
     controller.stop()?;
+    for event in events {
+        eprintln!("{event:?}");
+    }
     Ok(())
 }
 ```
 
-The default sample pack is empty. Load the click and guide samples your
-application needs, then pass them to `set_sample_pack` while the sampler is
-running.
+Click samples can be registered independently with `register_click_hard` and
+`register_click_soft` while the sampler is running. Count-in numbers come from
+cue bank entries named `one` through `six`.
 
 `Sampler::new()` opens the system default output. Audio stays silent until the
 controller starts it. Keep the sampler alive while it plays. On native targets,
@@ -86,10 +87,10 @@ registrations are applied synchronously on the calling thread. Browser device
 selection is controlled by the browser, so `set_audio_device` is unavailable.
 
 Browser code should load audio bytes itself and use `Sample::from_wave_bytes`
-with `register_track`, `register_cue`, or `register_pad`. The path-based loading
-helpers expect a filesystem and are intended for native targets. The track
-stretcher runs in WebAssembly. Use `try_wait_for_stop()` in browser code because
-`wait_for_stop()` blocks.
+with `register_track`, `register_cue`, or `register_pad`. Native code can load
+audio with `Sample::load_from_wave` or `Sample::load_from_mp3`. The track
+stretcher runs in WebAssembly. Read available events with `try_recv()` from
+the browser event loop so WebAudio can continue rendering.
 
 ## Choose an audio output
 
@@ -152,7 +153,8 @@ needs to control playback. Clones share the same sampler controls.
 use samplerlib::sampler::{PlaybackError, Sampler};
 
 fn main() -> Result<(), PlaybackError> {
-    let sampler = Sampler::new()?;
+    let mut sampler = Sampler::new()?;
+    let events = sampler.listen().ok_or("sampler is already being listened to")?;
     let controller = sampler.get_controller();
     let control_thread = std::thread::spawn({
         let controller = controller.clone();
@@ -161,10 +163,12 @@ fn main() -> Result<(), PlaybackError> {
             std::thread::sleep(std::time::Duration::from_secs(5));
             controller.set_bpm(104.0)?;
             std::thread::sleep(std::time::Duration::from_secs(5));
-            controller.stop_next_bar()
+            controller.stop()
         }
     });
-    sampler.wait_for_stop()?;
+    for event in events {
+        eprintln!("{event:?}");
+    }
     control_thread.join().map_err(|_| "controller thread panicked")??;
     Ok(())
 }
@@ -174,20 +178,14 @@ fn main() -> Result<(), PlaybackError> {
 creating the sampler with `sampler.attach_message_queue(queue)?`. The first
 `start()` begins playback from the
 first beat. `pause()` holds the playback position and the next `start()` resumes
-it. Repeated starts have no effect during playback. `stop()` silences audio and
-wakes `wait_for_stop()`, which releases the playback handles. Create a new
-sampler to play again after it stops.
-
-`stop_next_bar()` finishes the current bar and stops before the next downbeat.
-If queued before playback starts, it lets the first bar play. It wakes
-`wait_for_stop()` at the boundary, just as `stop()` does.
+it. Repeated starts have no effect during playback. While playing, `stop()`
+finishes the current bar and stops before the next downbeat. When idle or paused,
+it stops immediately. The event channel sends `Stopped` and closes once the
+sampler has stopped. Create a new sampler to play again.
 
 Use `controller.playback_status()?` to read status from another thread.
-
-Audio reads the latest settings at the start of each render buffer. Tempo
-changes keep the pending click on schedule and use the new tempo for subsequent
-intervals. Controller methods return an error if their value is invalid or the
-sampler has been dropped.
+Controller methods return an error if their value is invalid or the sampler has
+been dropped.
 
 `controller.set_click_volume(0.5)` sets the volume of both click samples.
 `controller.set_guide_volume(0.5)` sets the volume of the spoken count-in.
@@ -221,30 +219,30 @@ state. Pad status includes its selected preset, key, volume, brightness,
 envelope settings, and whether it is playing. Track status includes its key,
 current phase, and section position when one is active.
 
-To apply a change on the downbeat of the next bar, use a next-bar controller
-method.
+Tempo, meter, and click mode changes take effect on the next downbeat.
+Settings queued before playback apply on the first downbeat. The last pending
+value for each setting wins.
 
 ```rust,ignore
-controller.set_bpm_next_bar(104.0)?;
-controller.set_meter_next_bar(Meter::SixEight)?;
-controller.set_mode_next_bar(Mode::Hard)?;
+use samplerlib::sampler::{ClickMode, Meter};
+
+controller.set_bpm(104.0)?;
+controller.set_meter(Meter::SixEight)?;
+controller.set_click_mode(ClickMode::Hard)?;
 ```
 
-A next-bar command queued at startup takes effect at the start of the second
-bar. The last pending value for each setting wins. The audio downbeat triggers
-the changes.
-
-Use `apply_next_bar()` when tempo, meter, click mode, or track changes need to land
+Use `apply_changes()` when tempo, meter, click mode, or track changes need to land
 on the same downbeat. A section jump can also set whether the destination
 loops. Supply an ID to match the result to your request.
 
 ```rust,ignore
-use samplerlib::sampler::{Meter, NextBarChange, SectionJump, TrackSelection};
+use samplerlib::sampler::{ClickMode, Meter, NextBarChange, SectionJump, TrackSelection};
 
-controller.apply_next_bar(NextBarChange {
+controller.apply_changes(NextBarChange {
     id: 42,
     bpm: Some(104.0),
     meter: Some(Meter::SixEight),
+    click_mode: Some(ClickMode::Hard),
     track: Some(TrackSelection::Select(track_id)),
     section: Some(SectionJump { index: 1, looping: true }),
     ..NextBarChange::default()
@@ -257,19 +255,21 @@ A coordinated change takes precedence over separate commands for the same
 fields at that downbeat. An unavailable section skips the whole coordinated
 change.
 
-Use `sampler.take_events()` to get the feedback receiver once. Poll `try_recv()` for
-`NextBarApplied` or `NextBarSkipped` with the supplied ID. Standalone
-`jump_to_section_next_bar()` calls report `SectionJumped` or
-`SectionJumpSkipped`.
-Events describe the render timeline, which can run ahead of hardware playback.
-The receiver buffers up to 128 events. If it fills, new events are dropped,
-and `take_dropped_count()` returns and resets the number dropped. A stop
-discards changes whose downbeat has yet to render.
+Call `sampler.listen()` once to take the event receiver. On native builds,
+use `recv()` or iterate over the receiver to block until an event arrives.
+`Playing` and `Paused` report transport changes. `Stopped` is the final event.
 
-`controller.count_in_next_bar()` plays the guide samples alongside the clicks
-for one bar. In 6/8 it plays 1 / 2 / 3 / 2 / 3 / 3 on the eighth notes. In 4/4
-it plays 1 / 2 / 3 / 4 on the quarter notes. The count-in requires audio output
-and uses the meter that takes effect on its downbeat.
+`SectionChanged` reports entry into a section with its track ID and zero-based
+index. It also reports when the active section clears. Standalone section
+jumps report `SectionJumped` or `SectionJumpSkipped`. Grouped changes report
+`NextBarApplied` or `NextBarSkipped` with the supplied ID. Section events
+follow the render timeline, which can run ahead of hardware playback.
+
+`controller.count_in()` plays numbered cue bank samples alongside the
+clicks for one bar starting on the next downbeat. A count-in queued before
+playback starts on the second downbeat. In 6/8 it plays 1 through 6 on the
+eighth notes. In 4/4 it plays 1 through 4 on the quarter notes. The count-in
+requires audio output and uses the meter that takes effect on its downbeat.
 
 Use a cue bank to replace the first spoken count with a section name.
 For example, the intro cue plays “Intro, two, three, four” in 4/4.
@@ -287,7 +287,7 @@ let intro = sampler
     .next()
     .ok_or("Intro cue was not loaded")?;
 let controller = sampler.get_controller();
-controller.count_in_section_next_bar(intro)?;
+controller.count_in_section(intro)?;
 controller.start()?;
 ```
 
@@ -314,38 +314,36 @@ accepts `0.0` (mute) through `1.0` (full volume, the default). Changes apply on
 the next render buffer and carry over when you switch tracks. A muted track
 continues playing in sync.
 
-Set `TrackConfig::offset`
-(signed source frames) and `TrackConfig::offset_beats` (signed whole beats) to
-adjust alignment. The sampler uses the track BPM and source sample rate to
-round `offset_beats` to the nearest source frame, then adds `offset`. A positive
+Set `TrackConfig::offset_frames_till_first_beat`
+(signed source frames) and `TrackConfig::offset_beats_till_first_bar` (signed
+whole beats) to adjust alignment. The sampler uses the track BPM and source
+sample rate to round `offset_beats_till_first_bar` to the nearest source frame,
+then adds `offset_frames_till_first_beat`. A positive
 total places the first beat later in the source, a negative total places the
 first beat before the source begins, and zero places it at the start. When a
 track starts with a count-in, the track timeline begins one count-in bar early
 so the configured offset lands on the first beat as the count-in finishes.
 
-Use `TrackBank::with_generated_track_count_in()` when the configured offset
-marks the first musical downbeat. The sampler generates the preceding count-in
-when the guide is enabled or the track has sections. Longer pickups preserve
-the start of the recording by beginning playback on an earlier bar. For tracks
-with sections, subsequent cues play on the preceding section's last bar.
+The configured offset marks the first musical downbeat. The sampler generates
+the preceding count-in when spoken cues are enabled or the track has sections.
+Longer pickups preserve the start of the recording by beginning playback on an
+earlier bar. For tracks with sections, subsequent cues play on the preceding
+section's last bar.
 
-To register several tracks, pass their configs to `sampler.load_tracks`. WAV
-and MP3 files are decoded into memory before playback. Set `TrackConfig::key` and
+Decode each track to a `Sample` and call
+`sampler.register_track(config, Some(sample))` to add it. Pass `None` for an
+arrangement that has no backing audio. `TrackConfig` contains playback settings
+and does not carry a file path. For WAV and MP3 files on disk, use
+`Sample::load_from_wave(path)` or
+`Sample::load_from_mp3(path)`. For in-memory data, use
+`Sample::from_wave_bytes(bytes)` or `Sample::from_mp3_bytes(bytes)`. Set
+`TrackConfig::key` and
 `TrackConfig::bpm` to the recording's original key and tempo. The track
 follows the sampler's BPM while keeping its pitch. Use `controller.set_bpm(72.0)`
-to change tempo at the next eighth-note click boundary, or
-`controller.set_bpm_next_bar(72.0)` to apply it on the next downbeat.
+to change tempo on the next downbeat.
 
-If MP3 data is already in memory, decode it with `Sample::from_mp3_bytes(&bytes)`
-and pass the result to `sampler.register_track(config, sample)`. It decodes the
-byte slice directly without needing a temporary file. For MP3 files on disk,
-`Sample::load_from_mp3(path)` is the path-based equivalent.
-
-`sampler.load_tracks(configs)` returns `TrackId`s in config order after the
-audio renderer has registered them. To use `TrackBank` options such as section
-count-ins, load a bank and pass it to `sampler.load_track_bank(bank)`. You can
-then switch tracks through the controller; while playing, the switch takes
-effect at the next downbeat.
+Use the track's string `id` with the controller to select it. While playing, a
+switch takes effect at the next downbeat.
 
 Call `controller.set_key(MusicalKey::B)` to retune both the active track and
 tonic pad. The selection applies to subsequent tracks and pads. Until you
@@ -356,44 +354,42 @@ Building the dependency requires a C++ compiler and libclang.
 
 ```rust,no_run
 use samplerlib::sampler::{MusicalKey, PlaybackError, Sampler, TrackConfig};
+use samplerlib::Sample;
 
 fn main() -> Result<(), PlaybackError> {
-    let track_configs = [TrackConfig {
-        id: "center".into(),
-        path: "audio/backing.wav".into(),
-        bpm: 66.0,
-        key: MusicalKey::A,
-        offset: 0,
-        offset_beats: 0,
-        sections: vec![],
-    }];
-    let sampler = Sampler::new()?;
-    let center = sampler
-        .load_tracks(track_configs)?
-        .into_iter()
-        .next()
-        .ok_or("Center track was not loaded")?;
+    let mut sampler = Sampler::new()?;
+    let events = sampler.listen().ok_or("sampler is already being listened to")?;
+    let center = String::from("center");
+    sampler.register_track(
+        TrackConfig::new(center.clone())
+            .with_bpm(66.0)
+            .with_key(MusicalKey::A),
+        Some(Sample::load_from_wave("audio/backing.wav")?),
+    )?;
     let controller = sampler.get_controller();
     controller.set_bpm(66.0)?;
-    controller.set_track_next_bar(Some(center))?;
-    controller.count_in_next_bar()?;
+    controller.set_track(Some(center))?;
     controller.start()?;
-    sampler.wait_for_stop()?;
+    for event in events {
+        eprintln!("{event:?}");
+    }
     Ok(())
 }
 ```
 
 Call `set_track(Some(id))` before `start()` to start a track on the first
-downbeat. `set_track_next_bar(Some(id))` switches or restarts a track on the next
-downbeat, which is the start of the second bar when queued before playback.
-Use `set_track_next_bar(None)` to clear the track at that boundary. During
-playback, `set_track` also schedules the next downbeat. The last selection
-queued for each downbeat wins. At the end of a WAV, the track goes silent and
-the transport continues. Tracks, click, guide, and pads all use the selected
-audio output; their volume controls adjust the mix.
+downbeat. Pass the track's string ID. During playback, `set_track(Some(id))`
+switches or restarts the track on the next downbeat, and `set_track(None)`
+clears it at that boundary. The last selection queued for each downbeat wins.
+At the end of a WAV, the backing audio goes silent and the transport continues.
+Tracks, click, guide, and pads use the selected audio output. Their volume
+controls adjust the mix.
+
+Section timing and spoken cues continue for the configured bar counts even if
+the backing WAV ends before the arrangement does.
 
 Set `TrackConfig::sections` to the ordered sections in the song, or use an empty
-list for a track without a section guide.
+list when the track has no section arrangement.
 
 ```rust,ignore
 sections: vec![
@@ -408,8 +404,8 @@ sections: vec![
 ],
 ```
 
-The sampler plays a count-in on the first bar of each section, starting on
-the downbeat where the track is selected. With cues loaded using
+The sampler plays the first section count-in before the track starts. Later
+section count-ins play on the preceding section's last bar. With cues loaded using
 `sampler.load_cues(configs)`, the sampler
 matches section names to cue IDs after lowercasing and treating punctuation and
 other non-alphanumeric characters as spaces. It uses an exact match when possible
@@ -418,13 +414,7 @@ or the longest cue ID that matches the beginning of the name. For example,
 plays the plain count-in. A manual count-in queued for the same downbeat takes
 precedence. Restarting a track restarts its section sequence. The sampler counts
 transport bars, so match its meter to the recording. Read the metadata
-with `TrackBank::sections(track_id)`.
-
-Use `TrackBank::with_section_count_in_before_start()` for recordings like
-Center that include one count-in bar before the Intro. The first section's
-cue plays over that bar. Each following section's cue plays over the last
-bar of the preceding section. Specify section lengths in musical bars and
-leave the opening count-in bar out of those lengths.
+through `Sampler::list_tracks()`.
 
 During a section, call `controller.set_section_loop(true)` to repeat its
 backing audio and count-in until you call `controller.set_section_loop(false)`.
@@ -433,33 +423,33 @@ current pass finish and playback continue. Selecting, restarting, or clearing
 a track cancels the loop. The command has no effect when there is no active
 section.
 
-Call `controller.jump_to_section_next_bar(index)` to start the selected track
+Call `controller.jump_to_section(index)` to start the selected track
 at that section on the next downbeat. Indices start at zero and follow
 `TrackConfig::sections`. The last jump queued for a downbeat takes precedence.
 A successful jump clears any active loop and plays the destination count-in.
 Call `set_section_loop(true)` for the same downbeat to loop the destination.
-The sampler calculates the destination from
-the track offset, track BPM, and transport meter at the jump. If there is no
-selected track, the index is absent, or the destination falls beyond the WAV,
-playback continues as scheduled.
+The sampler calculates the destination from the track offset, track BPM, and
+transport meter at the jump. If there is no selected track or the index is
+absent, playback continues as scheduled. A destination can still advance the
+arrangement and its cue after the backing WAV ends; the backing audio remains
+silent from that point.
 
-Call `controller.jump_next(index)` during a section to jump to that section
-when the current section finishes. The request stays pending while a section
-loops. Calling it again during the same section replaces the previous target.
 Successful jumps and skipped destinations are reported as `SectionJumped` and
 `SectionJumpSkipped` events.
 
-## Play a section guide without a backing track
+## Play an arrangement without backing audio
 
-Load cue audio and a guide arrangement independently. A guide arrangement names
-the sections and gives each section a bar count; its timing follows the current
-sampler BPM and meter. Selecting a guide does not select or require a track.
+An arrangement uses the same track configuration whether or not it has backing
+audio. Load cue audio, register the arrangement with `None` for its sample, and
+select it like any other track. Its section timing follows the sampler BPM and
+meter.
 
 ```rust,ignore
-use samplerlib::sampler::{CueConfig, GuideConfig, GuideSection, PlaybackError, Sampler};
+use samplerlib::sampler::{CueConfig, PlaybackError, Sampler, TrackConfig, TrackSection};
 
 fn main() -> Result<(), PlaybackError> {
-    let sampler = Sampler::new()?;
+    let mut sampler = Sampler::new()?;
+    let events = sampler.listen().ok_or("sampler is already being listened to")?;
     sampler.load_cues([
         CueConfig {
             id: "verse".into(),
@@ -470,56 +460,61 @@ fn main() -> Result<(), PlaybackError> {
             path: "audio/chorus.wav".into(),
         },
     ])?;
-    let guide = sampler.register_guide(GuideConfig {
-        id: "song".into(),
-        sections: vec![
-            GuideSection {
+    let arrangement = String::from("song");
+    sampler.register_track(
+        TrackConfig::new(arrangement.clone()).with_sections([
+            TrackSection {
                 name: "Verse 1".into(),
                 bars: 8,
             },
-            GuideSection {
+            TrackSection {
                 name: "Chorus".into(),
                 bars: 16,
             },
-        ],
-    })?;
+        ]),
+        None,
+    )?;
     let controller = sampler.get_controller();
     controller.set_bpm(66.0)?;
-    controller.set_guide(Some(guide))?;
+    controller.set_track(Some(arrangement))?;
     controller.start()?;
-    sampler.wait_for_stop()?;
+    for event in events {
+        eprintln!("{event:?}");
+    }
     Ok(())
 }
 ```
 
-Section names are matched to cue IDs using the same normalized name matching as
-track sections. `set_guide(None)` clears the selected arrangement at the next
-downbeat. `start_guide()` and `stop_guide()` control whether spoken guide audio
-is audible; they do not select or stop the arrangement.
+Section names use the same normalized cue matching for arrangements with and
+without backing audio. `set_track(None)` clears the selected arrangement at the
+next downbeat. `start_guide()` and `stop_guide()` control whether spoken cue
+audio is audible; they do not select or stop the arrangement.
 
 ## Play tonic pads
 
-This example loads a user-provided pad preset, starts it at its root, and
-transitions to it in D. Pad controls are methods on `SamplerController`.
-
-While the sampler is running, `sampler.load_pads(configs)` appends pad samples
-and returns their `PadId`s in config order after they are ready for selection.
-You can then call `controller.set_pad()` or `set_pad_and_key()` with a returned
-ID.
+Load the audio into a `Sample`, configure its crossfade in `PadConfig`, and
+register it with `sampler.register_pad(config, sample)`. Pads always play and
+loop the entire sample. Use the config's string `id` with the controller to
+select it. Pad controls are methods on `SamplerController`.
 
 ```rust,no_run
-use samplerlib::sampler::{MusicalKey, PadSampleBank, PlaybackError, Sampler};
+use samplerlib::sample::Sample;
+use samplerlib::sampler::{LoopCrossfade, MusicalKey, PadConfig, PlaybackError, Sampler};
 
 fn main() -> Result<(), PlaybackError> {
-    let configs = [PadSampleBank::bundled_configs("audio/pads")
-        .find(|pad| pad.id == "choir")
-        .ok_or("Choir preset was not found")?];
+    let sample = Sample::load_from_wave("audio/pads/choir.wav")?;
     let sampler = Sampler::new()?;
-    let choir = sampler
-        .load_pads(configs)?
-        .into_iter()
-        .next()
-        .ok_or("Choir pad was not loaded")?;
+    let choir = String::from("choir");
+    sampler.register_pad(
+        PadConfig {
+            id: choir.clone(),
+            key: MusicalKey::FSharp,
+            loop_crossfade_frames: 0,
+            crossfade: LoopCrossfade::EqualPower,
+            gain_db: 0.0,
+        },
+        sample,
+    )?;
     let controller = sampler.get_controller();
     controller.start_pad()?;
     std::thread::sleep(std::time::Duration::from_secs(8));
@@ -528,8 +523,9 @@ fn main() -> Result<(), PlaybackError> {
 }
 ```
 
-The first registered pad and its root key are selected initially. Use
-`set_key()` or `set_pad()` to change one part of the selection.
+The first registered pad and its key are selected initially. Use
+`set_key()` or `set_pad(Some(id))` to change one part of the selection; pass the
+pad's string ID. `set_pad(None)` stops pad playback.
 `set_pad_and_key()` updates both in one transition. `stop_pad()` releases the
 voices and keeps the selection for the next `start_pad()`. The controller's
 `stop()` still ends the session. `set_pad_volume()` accepts `0.0..=1.0` and smooths changes over
@@ -547,6 +543,10 @@ initial brightness is 1.0, with a 50 ms smoothing time constant. Set
 `smoothing_time_ms` in a `TonicPadEqConfig` and pass it to
 `sampler.set_tonic_pad_eq_config(config)` to change those defaults.
 
+`controller.pad_status()?` returns a snapshot as soon as the first pad is
+registered. Playback commands and controller setting changes appear in the
+snapshot after the render worker processes them.
+
 Pad audio continues while the metronome transport is idle. The pad-enabled
 sampler prepares audio on a worker with one 128-frame block of nominal
 lookahead. The audio output converts prepared samples to the selected device's
@@ -555,41 +555,33 @@ current timeline position. A full pad command queue returns `WouldBlock`.
 
 ### Configure a pad WAV
 
-Set frame values from the original stereo WAV. The example uses a 48 kHz
-WAV with 480,000 source frames. End frames are exclusive. Keep the loop
-inside the sample range and the crossfade at or below half of the loop span.
-A zero-frame overlap makes a hard wrap. Use `Linear` if an equal-power
-overlap sounds louder with correlated material.
+The entire sample loops. Set `loop_crossfade_frames` to overlap its end with
+its beginning; zero makes a hard wrap. The overlap can be at most half the
+sample length. Use `Linear` if an equal-power overlap sounds louder with
+correlated material.
 
 ```rust,no_run
-use samplerlib::sampler::{LoopCrossfade, MusicalKey, PadConfig, PadSampleBank};
+use samplerlib::sample::Sample;
+use samplerlib::sampler::{LoopCrossfade, MusicalKey, PadConfig, PlaybackError, Sampler};
 
-fn main() -> std::io::Result<()> {
+fn main() -> Result<(), PlaybackError> {
+    let sample = Sample::load_from_wave("room.wav")?;
+    let loop_crossfade_frames = sample.frames() / 10;
     let room = PadConfig {
         id: "room".into(),
-        name: "Room".into(),
-        path: "room.wav".into(),
-        source_sample_rate: 48_000,
-        root_key: MusicalKey::FSharp,
-        sample_start: 0,
-        sample_end: 480_000,
-        loop_start: 48_000,
-        loop_end: 432_000,
-        loop_crossfade_frames: 24_000,
+        key: MusicalKey::FSharp,
+        loop_crossfade_frames,
         crossfade: LoopCrossfade::EqualPower,
         gain_db: 0.0,
     };
-    let bank = PadSampleBank::load([room])?;
-    let _room = bank.id("room");
+    let sampler = Sampler::new()?;
+    sampler.register_pad(room, sample)?;
     Ok(())
 }
 ```
 
-Use `PadSampleBank::bundled_configs("audio/pads")` as a starting point when
-you have WAV files matching the preset filenames, or create custom configs for
-your own samples.
-The bank fully decodes its WAVs in memory before playback. Loading just the
-pads you need reduces startup time and memory use. Pad gain is trimmed by a
+`Sample::load_from_wave` decodes and resamples the audio before registration.
+Create a config for each sample you want to use. Pad gain is trimmed by a
 fixed bank-wide factor when needed, then reduced smoothly as voices overlap
 to keep their combined peak in range.
 Use the controller's click, guide, track, and pad volume methods to balance

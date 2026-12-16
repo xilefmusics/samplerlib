@@ -41,21 +41,22 @@ Load click samples, create the sampler, and control playback through a cloned
 controller:
 
 ```rust,no_run
-use samplerlib::sample::{Sample, SamplePack};
+use samplerlib::sample::Sample;
 use samplerlib::sampler::{PlaybackError, Sampler};
 
 fn main() -> Result<(), PlaybackError> {
-    let sampler = Sampler::new()?;
-    sampler.set_sample_pack(SamplePack {
-        click_hard: Sample::load_from_wave("hard.wav")?,
-        click_soft: Sample::load_from_wave("soft.wav")?,
-        ..SamplePack::default()
-    })?;
+    let mut sampler = Sampler::new()?;
+    let events = sampler.listen().ok_or("sampler is already being listened to")?;
+    sampler.register_click_hard(Sample::load_from_wave("hard.wav")?)?;
+    sampler.register_click_soft(Sample::load_from_wave("soft.wav")?)?;
     let controller = sampler.get_controller();
     controller.set_bpm(96.0)?;
     controller.start()?;
     std::thread::sleep(std::time::Duration::from_secs(5));
     controller.stop()?;
+    for event in events {
+        eprintln!("{event:?}");
+    }
     Ok(())
 }
 ```
@@ -69,7 +70,7 @@ also needs a C++ compiler and libclang.
 | Feature | Enabled by default | Adds |
 | --- | :---: | --- |
 | `sampler` | Yes | Playback engine, audio devices, samples, tracks, cues, and pads |
-| `bin` | No | `samplerlib` command line for running audio algorithms on WAV and MP3 files |
+| `bin` | No | `samplerlib` command line for sampler playback and audio algorithms |
 | `audio-reader` | Yes | `sample::AudioChunkReader` for bounded WAV and MP3 decoding |
 | `detect-beat-offset` | No | Beat-grid phase detection with `BeatOffsetStreamAnalyzer` |
 | `detect-bpm` | No | BPM and tempo-change detection in `samplerlib::algorithms` |
@@ -90,12 +91,49 @@ interleaved `f32` samples in chunks of at most 4,096 frames. The `sampler` and
 `bin` features enable it automatically.
 
 Build the command line with `cargo build --no-default-features --features bin`.
-It provides `bpm`, `beat-offset`, `musical-key`, and `process-voice-cue`
-subcommands. Algorithm commands accept WAV or MP3 audio. Beat offset also needs
-the track tempo, and voice cue processing writes a processed WAV file. The
-detection commands decode audio in chunks; beat offset uses a temporary PCM
-file for its final refinement. Voice cue processing still uses the algorithm's
-buffer-based API:
+It provides `play`, `bpm`, `beat-offset`, `musical-key`, and `process-voice-cue`
+subcommands. The playback command uses the default audio output and runs until
+the process is interrupted. Provide any nonempty subset of click, pad, track,
+and guide inputs. Supply hard and soft clicks separately with `--click-hard`
+and `--click-soft`. Pad samples loop over their full length at root C unless
+`--pad-key` specifies the sample's actual root. Track source metadata defaults
+to 120 BPM, key C, and a zero beat offset; `--bpm` and `--key` set the sampler
+tempo and target key, while `--track-bpm`, `--track-key`,
+`--track-offset-frames-till-first-beat`, and
+`--track-offset-beats-till-first-bar` set the track source metadata. The frame
+offset is measured at the track's decoded sample rate. A
+guide requires both a JSON arrangement and a `.cuebank` file. Section names
+should match cue names in the bank. Count-in numbers use cues named `one`
+through `six` from the cue bank. When a track and guide are both selected,
+playback includes a one-bar lead-in so the guide speaks the first section before
+the track reaches its configured beat offset.
+
+For example, `arrangement.json` can contain:
+
+```json
+{
+  "id": "song",
+  "sections": [
+    { "name": "Verse", "bars": 8 },
+    { "name": "Chorus", "bars": 16 }
+  ]
+}
+```
+
+Start a combination of sources like this:
+
+```sh
+cargo run --no-default-features --features bin -- play \
+  --click-hard hard.wav --click-soft weak.wav --pad tonic.wav --track backing.mp3 \
+  --bpm 96 --track-bpm 90 --key d --track-key c \
+  --track-offset-frames-till-first-beat 23194 --track-offset-beats-till-first-bar=-1 \
+  --guide-json arrangement.json --cuebank cues.cuebank
+```
+
+Algorithm commands accept WAV or MP3 audio. Beat offset also needs the track
+tempo, and voice cue processing writes a processed WAV file. Detection commands
+decode audio in chunks; beat offset uses a temporary PCM file for its final
+refinement. Voice cue processing still uses the algorithm's buffer-based API:
 
 ```sh
 cargo run --no-default-features --features bin -- bpm track.mp3
