@@ -4,6 +4,12 @@ Notable changes to samplerlib are recorded here.
 
 ## Unreleased
 
+## 0.3.1
+
+- Add CLI controls to jump to a guide section or loop the current section.
+- Fix section jumps so they take effect after the current section ends, with
+  the latest requested destination taking precedence.
+
 ## 0.3.0
 
 - Breaking change — Refactor sampler configuration and event listening around
