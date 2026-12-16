@@ -106,7 +106,12 @@ guide requires both a JSON arrangement and a `.cuebank` file. Section names
 should match cue names in the bank. Count-in numbers use cues named `one`
 through `six` from the cue bank. When a track and guide are both selected,
 playback includes a one-bar lead-in so the guide speaks the first section before
-the track reaches its configured beat offset.
+the track reaches its configured beat offset. With a guide arrangement loaded,
+the command lists its sections and repeatedly prompts for a one-based section
+number or `l` to loop the current section. Each number queues a jump to that
+section after the current section finishes, disabling its loop if needed. A
+later selection during the same section replaces the earlier one. Press Ctrl-D
+to stop playback.
 
 For example, `arrangement.json` can contain:
 

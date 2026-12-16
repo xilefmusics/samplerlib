@@ -1,6 +1,7 @@
 use super::control::{click_interval, validate_bpm, CountIn};
 use super::{
-    Meter, MusicalKey, SectionJumpError, TrackPhase, TrackPlaybackStatus, TrackSectionPosition,
+    Meter, MusicalKey, SamplerEvent, SectionJumpError, TrackPhase, TrackPlaybackStatus,
+    TrackSectionPosition,
 };
 use crate::sample::Sample;
 #[cfg(test)]
@@ -370,6 +371,7 @@ struct TrackCursor {
     initial_count_in_complete: bool,
     next_section: usize,
     next_section_looping: Option<bool>,
+    jump_next: Option<usize>,
     section: Option<SectionCursor>,
 }
 
@@ -623,6 +625,7 @@ impl TrackPlayer {
                 initial_count_in_complete: false,
                 next_section: 0,
                 next_section_looping: None,
+                jump_next: None,
                 section: None,
             }
         });
@@ -674,12 +677,25 @@ impl TrackPlayer {
         cursor.initial_count_in_complete = false;
         cursor.next_section = index;
         cursor.next_section_looping = None;
+        cursor.jump_next = None;
         cursor.start_section(track.config.sections[index].bars, looping);
         track.section_count_ins[index]
     }
 
-    pub fn count_in_at_downbeat(&mut self, section_loop: Option<bool>) -> Option<CountIn> {
-        let cursor = self.cursor.as_mut()?;
+    pub fn schedule_jump_to_section(&mut self, index: usize) {
+        if let Some(cursor) = &mut self.cursor {
+            cursor.jump_next = Some(index);
+        }
+    }
+
+    pub fn count_in_at_downbeat(
+        &mut self,
+        section_loop: Option<bool>,
+        meter: Meter,
+    ) -> (Option<CountIn>, Option<SamplerEvent>) {
+        let Some(cursor) = self.cursor.as_mut() else {
+            return (None, None);
+        };
         let track = track_in_banks(self.bank.as_ref(), &self.additions, cursor.id);
         if cursor.lead_in_pending {
             if section_loop.is_some() && !track.config.sections.is_empty() {
@@ -687,14 +703,14 @@ impl TrackPlayer {
             }
             if cursor.lead_in_bars_to_wait > 0 {
                 cursor.lead_in_bars_to_wait -= 1;
-                return None;
+                return (None, None);
             }
             cursor.lead_in_pending = false;
             cursor.initial_count_in_complete = true;
             let count_in = opening_count_in(cursor, track);
             cursor.deferred_count_in = None;
             cursor.manual_count_in_pending = false;
-            return count_in;
+            return (count_in, None);
         }
         cursor.initial_count_in_complete = false;
         let completed = if let Some(current) = &mut cursor.section {
@@ -712,7 +728,7 @@ impl TrackPlayer {
                 current.bars_remaining -= 1;
                 current.next_section_count_in =
                     !current.looping && current.bars_remaining == 0 && has_next_section;
-                return final_bar_count_in(cursor, track);
+                return (final_bar_count_in(cursor, track), None);
             }
             if current.looping {
                 let index = cursor.next_section - 1;
@@ -720,22 +736,51 @@ impl TrackPlayer {
                 current.bars_remaining = track.config.sections[index].bars - 1;
                 cursor.seek_to_section(start);
                 self.stretch.invalidate();
-                return final_bar_count_in(cursor, track);
+                return (final_bar_count_in(cursor, track), None);
             }
             true
         } else {
             false
         };
 
+        let mut section_jump_event = None;
+        if completed {
+            cursor.section = None;
+            if let Some(index) = cursor.jump_next.take() {
+                let destination = track
+                    .config
+                    .sections
+                    .get(index)
+                    .zip(track.section_start_frame(index, meter));
+                if let Some((section, frame)) = destination {
+                    cursor.seek_to_section(TrackPosition { frame, fraction: 0 });
+                    self.stretch.invalidate();
+                    cursor.lead_in_pending = false;
+                    cursor.next_section = index;
+                    cursor.next_section_looping = None;
+                    cursor.start_section(section.bars, false);
+                    return (None, Some(SamplerEvent::SectionJumped { index }));
+                }
+                let reason = if index >= track.config.sections.len() {
+                    SectionJumpError::UnknownSection
+                } else {
+                    SectionJumpError::UnplayableSection
+                };
+                section_jump_event = Some(SamplerEvent::SectionJumpSkipped { index, reason });
+            }
+        }
+
         cursor.section = None;
-        let section = track.config.sections.get(cursor.next_section)?;
+        let Some(section) = track.config.sections.get(cursor.next_section) else {
+            return (None, section_jump_event);
+        };
         let looping = cursor
             .next_section_looping
             .take()
             .or_else(|| (!completed).then_some(section_loop).flatten())
             .unwrap_or(false);
         cursor.start_section(section.bars, looping);
-        final_bar_count_in(cursor, track)
+        (final_bar_count_in(cursor, track), section_jump_event)
     }
 
     pub fn next_count_in(&self, section_loop: Option<bool>) -> Option<CountIn> {
@@ -828,7 +873,10 @@ fn final_bar_count_in(cursor: &TrackCursor, track: &Track) -> Option<CountIn> {
     if current.looping {
         return Some(track.section_count_ins[cursor.next_section - 1]);
     }
-    track.section_count_ins.get(cursor.next_section).copied()
+    cursor
+        .jump_next
+        .and_then(|index| track.section_count_ins.get(index).copied())
+        .or_else(|| track.section_count_ins.get(cursor.next_section).copied())
 }
 
 fn opening_count_in(cursor: &TrackCursor, track: &Track) -> Option<CountIn> {

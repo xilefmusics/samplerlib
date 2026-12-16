@@ -245,6 +245,16 @@ fn run_play(options: PlayOptions) -> Result<(), Box<dyn Error>> {
         .as_deref()
         .map(load_guide_json)
         .transpose()?;
+    let guide_sections = arrangement
+        .as_ref()
+        .map(|config| {
+            config
+                .sections
+                .iter()
+                .map(|section| section.name.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let sample = options.track.as_deref().map(load_sample).transpose()?;
     if sample.is_some() || arrangement.is_some() {
         let config = match (arrangement, options.track.as_deref()) {
@@ -342,10 +352,73 @@ fn run_play(options: PlayOptions) -> Result<(), Box<dyn Error>> {
     }
 
     print_playback_status(&controller)?;
-    for event in events {
-        eprintln!("sampler event: {event:?}");
+    if guide_sections.is_empty() {
+        for event in events {
+            eprintln!("sampler event: {event:?}");
+        }
+    } else {
+        println!("Guide sections:");
+        for (index, section) in guide_sections.iter().enumerate() {
+            println!("{}. {section}", index + 1);
+        }
+        println!("Enter a section number to jump or l to loop the current section.");
+        println!("Press Ctrl-D to stop.");
+        let _event_listener = std::thread::spawn(move || {
+            for event in events {
+                eprintln!("sampler event: {event:?}");
+            }
+        });
+        loop {
+            print!("Section number or l: ");
+            io::stdout().flush()?;
+            let mut input = String::new();
+            if io::stdin().read_line(&mut input)? == 0 {
+                break;
+            }
+            match parse_section_command(&input, guide_sections.len()) {
+                Some(SectionCommand::Jump(index)) => {
+                    controller.jump_to_section(index)?;
+                    println!(
+                        "Jump queued to section {}: {}",
+                        index + 1,
+                        guide_sections[index]
+                    );
+                }
+                Some(SectionCommand::Loop) => {
+                    controller.loop_current_section()?;
+                    println!("Loop queued for the current section.");
+                }
+                None => eprintln!(
+                    "Enter a number from 1 to {}, or l to loop.",
+                    guide_sections.len()
+                ),
+            }
+        }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SectionCommand {
+    Jump(usize),
+    Loop,
+}
+
+fn parse_section_command(input: &str, section_count: usize) -> Option<SectionCommand> {
+    if input.trim().eq_ignore_ascii_case("l") {
+        Some(SectionCommand::Loop)
+    } else {
+        parse_section_number(input, section_count).map(SectionCommand::Jump)
+    }
+}
+
+fn parse_section_number(input: &str, section_count: usize) -> Option<usize> {
+    input
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|number| (1..=section_count).contains(number))
+        .map(|number| number - 1)
 }
 
 fn print_playback_status(controller: &SamplerController) -> io::Result<()> {
@@ -748,6 +821,20 @@ mod tests {
                 bars: 8,
             }]
         );
+    }
+
+    #[test]
+    fn section_input_maps_numbers_and_loop_command() {
+        assert_eq!(parse_section_command("1", 3), Some(SectionCommand::Jump(0)));
+        assert_eq!(
+            parse_section_command(" 3\n", 3),
+            Some(SectionCommand::Jump(2))
+        );
+        assert_eq!(parse_section_command("l", 3), Some(SectionCommand::Loop));
+        assert_eq!(parse_section_command("L", 3), Some(SectionCommand::Loop));
+        assert_eq!(parse_section_command("0", 3), None);
+        assert_eq!(parse_section_command("4", 3), None);
+        assert_eq!(parse_section_command("verse", 3), None);
     }
 
     #[test]

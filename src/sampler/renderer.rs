@@ -615,19 +615,18 @@ impl Renderer {
                 return Some(count_in);
             }
             if let Some(index) = section_jump {
-                match track.section_frame(None, index, meter) {
-                    Ok(frame) => {
-                        let count_in =
-                            track.jump_to_section(index, frame, section_loop.unwrap_or(false));
-                        controls.emit(SamplerEvent::SectionJumped { index });
-                        return Some(count_in);
-                    }
-                    Err(reason) => {
-                        controls.emit(SamplerEvent::SectionJumpSkipped { index, reason })
-                    }
-                }
+                track.schedule_jump_to_section(index);
             }
-            track.count_in_at_downbeat(section_loop)
+            let section_loop = if section_jump.is_some() {
+                Some(false)
+            } else {
+                section_loop
+            };
+            let (count_in, event) = track.count_in_at_downbeat(section_loop, meter);
+            if let Some(event) = event {
+                controls.emit(event);
+            }
+            count_in
         });
         self.count_in = manual_count_in
             .or(track_count_in)
