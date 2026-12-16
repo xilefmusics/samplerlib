@@ -348,11 +348,11 @@ impl Timeline {
                             Ok(ids)
                         }
                     });
-                    if result.is_ok() {
-                        let count = self.pads.as_ref().map_or(0, PadEngine::len);
-                        if let Some(pads) = controls.pad_controls() {
-                            pads.set_count(count);
-                        }
+                    if let (Ok(_), Some(engine), Some(pads)) =
+                        (&result, &self.pads, controls.pad_controls())
+                    {
+                        pads.publish_status(engine.playback_status());
+                        pads.set_count(engine.len());
                     }
                     let _ = response.send(result);
                 }
@@ -496,12 +496,13 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sample::{Sample, SamplePack};
+    use crate::sample::Sample;
     use crate::sampler::control::{AudioControls, PadControls};
     use crate::sampler::track::tests::TestWavs;
+    use crate::sampler::track::TrackBank;
     use crate::sampler::{
-        Meter, Mode, MusicalKey, PadId, PadSampleBank, SamplerMessage, SamplerMessageQueue,
-        TonicPadEqConfig, TonicPadMessage, TrackBank,
+        ClickMode, CueBank, CueConfig, Meter, MusicalKey, PadId, PadSampleBank, SamplerEvent,
+        SamplerMessage, SamplerMessageQueue, TonicPadEqConfig, TonicPadMessage,
     };
     use std::sync::mpsc::{self, Receiver};
     use std::time::Instant;
@@ -515,7 +516,7 @@ mod tests {
         Vec<OutputReader>,
         Arc<Controls>,
         SamplerMessageQueue,
-        Receiver<()>,
+        Receiver<SamplerEvent>,
     ) {
         let min = *rates.iter().min().unwrap();
         let max = *rates.iter().max().unwrap();
@@ -523,7 +524,7 @@ mod tests {
             min,
             rates.len(),
             Meter::default(),
-            Mode::Hard,
+            ClickMode::Hard,
             true,
             true,
             0,
@@ -535,9 +536,7 @@ mod tests {
             Some(audio),
             Some(PadControls::new(1)),
             tracks.as_ref().map_or(0, TrackBank::len),
-            0,
             stop,
-            None,
         ));
         let queue = SamplerMessageQueue::new();
         queue
@@ -552,15 +551,17 @@ mod tests {
         queue.attach(&controls).unwrap();
         let frame = [0.2, 0.0];
         let guide = [0.0, 0.3];
-        let pack = SamplePack {
-            click_hard: Sample::from_samples(frame.repeat(256)).unwrap(),
-            guide_count_one: Sample::from_samples(guide.repeat(256)).unwrap(),
-            guide_count_two: Sample::from_samples(Vec::new()).unwrap(),
-            guide_count_three: Sample::from_samples(Vec::new()).unwrap(),
-            guide_count_four: Sample::from_samples(Vec::new()).unwrap(),
-            ..SamplePack::default()
-        };
-        let renderer = Renderer::new(&pack, max, tracks, None, None).unwrap();
+        let hard = Sample::from_samples(frame.repeat(256)).unwrap();
+        let count_one = Sample::from_samples(guide.repeat(256)).unwrap();
+        let count_cues = CueBank::from_sample(
+            CueConfig {
+                id: "one".into(),
+                path: std::path::PathBuf::new(),
+            },
+            count_one,
+        )
+        .unwrap();
+        let renderer = Renderer::new(Some(&hard), None, max, tracks, Some(&count_cues)).unwrap();
         let tone = (0..64)
             .flat_map(|frame| {
                 let phase = std::f32::consts::TAU * 160.0 * frame as f32 / max as f32;
@@ -609,10 +610,11 @@ mod tests {
     fn queues_consecutive_blocks_for_large_output_callbacks() {
         let wavs = TestWavs::new();
         let pcm: Vec<i16> = (1..=4096).collect();
-        let bank = TrackBank::load([wavs.track("burst", 2560, 1, &pcm, 0)]).unwrap();
+        let bank = TrackBank::from_test_files([wavs.track("burst", 2560, 1, &pcm, 0)]).unwrap();
         let track = bank.id("burst").unwrap();
         let (_worker, mut readers, controls, _, _) = start(vec![2560, 2560], Some(bank), |queue| {
             for message in [
+                SamplerMessage::StopGuide,
                 SamplerMessage::SetTrack(Some(track)),
                 SamplerMessage::SetClickWriter(1),
                 SamplerMessage::SetGuideWriter(1),
@@ -648,7 +650,8 @@ mod tests {
     #[test]
     fn mute_gates_track_and_pad_without_changing_their_levels_or_playback() {
         let wavs = TestWavs::new();
-        let bank = TrackBank::load([wavs.track("track", 2560, 1, &[8192; 8192], 0)]).unwrap();
+        let bank =
+            TrackBank::from_test_files([wavs.track("track", 2560, 1, &[8192; 8192], 0)]).unwrap();
         let track = bank.id("track").unwrap();
         let (_worker, mut readers, controls, queue, _stop) =
             start(vec![2560, 2560], Some(bank), |queue| {
@@ -656,6 +659,7 @@ mod tests {
                     SamplerMessage::SetMuted(MixerChannel::Click, true),
                     SamplerMessage::SetMuted(MixerChannel::Track, true),
                     SamplerMessage::SetMuted(MixerChannel::Pad, true),
+                    SamplerMessage::StopGuide,
                     SamplerMessage::SetTrack(Some(track)),
                     SamplerMessage::SetPadWriter(1),
                     SamplerMessage::Start,
@@ -701,7 +705,7 @@ mod tests {
             start(vec![2560, 1280, 2560], None, |queue| {
                 queue.send(SamplerMessage::SetGuideWriter(1)).unwrap();
                 queue.send(SamplerMessage::SetPadWriter(2)).unwrap();
-                queue.send(SamplerMessage::CountInNextBar).unwrap();
+                queue.send(SamplerMessage::CountIn).unwrap();
                 queue.send(SamplerMessage::Start).unwrap();
             });
         let mut guide = [[0.0; 2]; BUFFER_FRAMES];
@@ -715,7 +719,7 @@ mod tests {
             assert!(pad.iter().all(|frame| frame[0] == 0.0));
             assert!(pad[32..].iter().any(|frame| frame[1] < -0.04));
             if block >= 16 {
-                assert!(guide[2][1] > 0.2);
+                assert!(guide[2][1] > 0.1);
             } else {
                 assert_eq!(guide, [[0.0; 2]; BUFFER_FRAMES]);
             }
@@ -723,7 +727,7 @@ mod tests {
 
         queue.send(SamplerMessage::SetClickWriter(1)).unwrap();
         queue.send(SamplerMessage::SetPadWriter(1)).unwrap();
-        queue.send(SamplerMessage::CountInNextBar).unwrap();
+        queue.send(SamplerMessage::CountIn).unwrap();
         let mut shared_guide_mix = false;
         let mut shared_click_mix = false;
         let mut peak_shared_guide = 0.0_f32;
@@ -740,7 +744,7 @@ mod tests {
                     .fold(peak_shared_guide, |peak, frame| peak.max(frame[1]));
                 shared_guide_mix |= shared
                     .iter()
-                    .any(|frame| frame[1] > 0.25 && frame[1] < 0.27);
+                    .any(|frame| frame[1] > 0.12 && frame[1] < 0.16);
                 shared_click_mix |= shared
                     .iter()
                     .any(|frame| frame[0] > 0.18 && frame[1] < -0.04);
@@ -756,17 +760,21 @@ mod tests {
             start(vec![2560, 2560], None, |queue| {
                 queue.send(SamplerMessage::SetPadWriter(1)).unwrap();
                 queue.send(SamplerMessage::Start).unwrap();
-                queue.send(SamplerMessage::StopNextBar).unwrap();
+                queue.send(SamplerMessage::Stop).unwrap();
             });
         for _ in 0..17 {
             next(&mut readers[0], &controls);
         }
-        assert!(stop.try_recv().is_err());
+        assert_eq!(stop.try_recv(), Ok(SamplerEvent::Playing));
+        assert_eq!(stop.try_recv(), Err(TryRecvError::Empty));
         for _ in 0..16 {
             let pad = next(&mut readers[1], &controls);
             assert!(pad[32..].iter().any(|frame| frame[1] < -0.04));
         }
-        stop.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            stop.recv_timeout(Duration::from_secs(2)),
+            Ok(SamplerEvent::Stopped)
+        );
         assert_eq!(next(&mut readers[0], &controls), [[0.0; 2]; BUFFER_FRAMES]);
         assert!(queue
             .send(SamplerMessage::TonicPad(TonicPadMessage::Start))
@@ -777,7 +785,7 @@ mod tests {
     fn resumes_the_backing_track_at_the_next_buffer_after_pause() {
         let wavs = TestWavs::new();
         let pcm: Vec<i16> = (1..=512).collect();
-        let bank = TrackBank::load([wavs.track("test", 2560, 1, &pcm, 0)]).unwrap();
+        let bank = TrackBank::from_test_files([wavs.track("test", 2560, 1, &pcm, 0)]).unwrap();
         let track = bank.id("test").unwrap();
         let (_worker, mut readers, controls, queue, stop) =
             start(vec![2560, 2560], Some(bank), |queue| {
@@ -787,10 +795,21 @@ mod tests {
                 queue.send(SamplerMessage::SetPadWriter(1)).unwrap();
                 queue.send(SamplerMessage::Start).unwrap();
             });
-        assert_eq!(next(&mut readers[0], &controls)[0], [1.0 / 32768.0; 2]);
-        assert!(next(&mut readers[1], &controls)
-            .iter()
-            .any(|frame| *frame != [0.0; 2]));
+        let mut guide_started = false;
+        let mut track_started = false;
+        for _ in 0..32 {
+            let track = next(&mut readers[0], &controls);
+            guide_started |= next(&mut readers[1], &controls)
+                .iter()
+                .any(|frame| *frame != [0.0; 2]);
+            if track[0] != [0.0; 2] {
+                assert_eq!(track[0], [1.0 / 32768.0; 2]);
+                track_started = true;
+                break;
+            }
+        }
+        assert!(guide_started);
+        assert!(track_started);
 
         queue.send(SamplerMessage::Pause).unwrap();
         for reader in &mut readers {
@@ -800,7 +819,8 @@ mod tests {
                 assert_eq!(buffer, [[0.0; 2]; BUFFER_FRAMES]);
             }
         }
-        assert!(stop.try_recv().is_err());
+        assert_eq!(stop.try_recv(), Ok(SamplerEvent::Playing));
+        assert_eq!(stop.try_recv(), Ok(SamplerEvent::Paused));
 
         queue.send(SamplerMessage::Start).unwrap();
         let expected = std::array::from_fn(|i| [f32::from(pcm[BUFFER_FRAMES + i]) / 32768.0; 2]);
@@ -817,11 +837,12 @@ mod tests {
                 (phase.sin() * 12_000.0) as i16
             })
             .collect();
-        let bank = TrackBank::load([wavs.track("test", rate, 1, &pcm, 0)]).unwrap();
+        let bank = TrackBank::from_test_files([wavs.track("test", rate, 1, &pcm, 0)]).unwrap();
         let track = bank.id("test").unwrap();
         let (_worker, mut readers, controls, queue, _) = start(vec![rate], Some(bank), |queue| {
             for message in [
                 SamplerMessage::SetKey(MusicalKey::B),
+                SamplerMessage::StopGuide,
                 SamplerMessage::SetTrack(Some(track)),
                 SamplerMessage::SetClickVolume(0.0),
                 SamplerMessage::Start,
@@ -861,14 +882,15 @@ mod tests {
     fn mixes_the_track_on_the_pad_worker_and_drains_its_route_before_stop() {
         let wavs = TestWavs::new();
         let config = wavs.track("test", 2560, 1, &vec![4096; 3000], 1);
-        let bank = TrackBank::load([config]).unwrap();
+        let bank = TrackBank::from_test_files([config]).unwrap();
         let track = bank.id("test").unwrap();
         let (_worker, mut readers, controls, _, stop) =
             start(vec![2560, 2560], Some(bank), |queue| {
+                queue.send(SamplerMessage::StopGuide).unwrap();
                 queue.send(SamplerMessage::SetTrack(Some(track))).unwrap();
                 queue.send(SamplerMessage::SetTrackWriter(1)).unwrap();
                 queue.send(SamplerMessage::Start).unwrap();
-                queue.send(SamplerMessage::StopNextBar).unwrap();
+                queue.send(SamplerMessage::Stop).unwrap();
             });
         for _ in 0..15 {
             let backing = next(&mut readers[1], &controls);
@@ -879,10 +901,14 @@ mod tests {
         for _ in 0..2 {
             next(&mut readers[0], &controls);
         }
-        assert!(stop.try_recv().is_err());
+        assert_eq!(stop.try_recv(), Ok(SamplerEvent::Playing));
+        assert_eq!(stop.try_recv(), Err(TryRecvError::Empty));
         let last = next(&mut readers[1], &controls);
         assert!(last.iter().all(|frame| frame[0] == 0.125));
-        stop.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            stop.recv_timeout(Duration::from_secs(2)),
+            Ok(SamplerEvent::Stopped)
+        );
         assert_eq!(next(&mut readers[1], &controls), [[0.0; 2]; BUFFER_FRAMES]);
     }
 

@@ -1,11 +1,18 @@
 use super::*;
-use crate::sample::{Sample, SamplePack};
+use crate::sample::Sample;
 use crate::sampler::{
-    BufferedStereoWriter, CueBank, CueConfig, Mode, NextBarChange, PlaybackError, Sampler,
+    BufferedStereoWriter, ClickMode, CueBank, CueConfig, NextBarChange, PlaybackError, Sampler,
     SamplerEvent, SamplerMessage, SamplerMessageQueue, SectionJump, StereoBuffer, TonicPadMessage,
     TrackSelection, BUFFER_FRAMES,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct TestTrackConfig {
+    pub config: TrackConfig,
+    pub path: PathBuf,
+}
 
 pub struct TestWavs(PathBuf);
 
@@ -32,8 +39,8 @@ impl TestWavs {
         rate: u32,
         channels: u16,
         pcm: &[i16],
-        offset: i64,
-    ) -> TrackConfig {
+        offset_frames_till_first_beat: i64,
+    ) -> TestTrackConfig {
         let path = self.0.join(format!("{id}.wav"));
         let data_len = (pcm.len() * 2) as u32;
         let mut bytes = b"RIFF".to_vec();
@@ -50,14 +57,16 @@ impl TestWavs {
         bytes.extend(data_len.to_le_bytes());
         bytes.extend(pcm.iter().flat_map(|sample| sample.to_le_bytes()));
         fs::write(&path, bytes).unwrap();
-        TrackConfig {
-            id: id.into(),
+        TestTrackConfig {
+            config: TrackConfig {
+                id: id.into(),
+                bpm: 300.0,
+                key: MusicalKey::A,
+                offset_frames_till_first_beat,
+                offset_beats_till_first_bar: 0,
+                sections: Vec::new(),
+            },
             path,
-            bpm: 300.0,
-            key: MusicalKey::A,
-            offset,
-            offset_beats: 0,
-            sections: Vec::new(),
         }
     }
 }
@@ -87,16 +96,9 @@ impl BufferedStereoWriter for Writer {
     }
 }
 
-fn pack() -> SamplePack {
+fn click_samples() -> (Sample, Sample) {
     let one_frame = |value| Sample::from_samples(vec![value; 2]).unwrap();
-    SamplePack {
-        click_hard: one_frame(0.5),
-        click_soft: one_frame(0.0),
-        guide_count_one: one_frame(0.25),
-        guide_count_two: Sample::from_samples(Vec::new()).unwrap(),
-        guide_count_three: Sample::from_samples(Vec::new()).unwrap(),
-        guide_count_four: Sample::from_samples(Vec::new()).unwrap(),
-    }
+    (one_frame(0.5), one_frame(0.0))
 }
 
 fn record(callback: &mut Callback, blocks: usize) -> Vec<[f32; 2]> {
@@ -109,28 +111,54 @@ fn record(callback: &mut Callback, blocks: usize) -> Vec<[f32; 2]> {
     result
 }
 
+fn with_render_pump<T>(
+    sampler: &mut crate::sampler::TestSampler<Callback>,
+    operation: impl FnOnce(&Sampler) -> T,
+) -> T {
+    let callback = sampler
+        .audio
+        .writers
+        .remove(0)
+        .downcast::<Callback>()
+        .unwrap();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let thread_stopped = Arc::clone(&stopped);
+    let renderer = std::thread::spawn(move || {
+        let mut callback = *callback;
+        let mut buffer = [[0.0; 2]; BUFFER_FRAMES];
+        while !thread_stopped.load(Ordering::Acquire) {
+            callback(&mut buffer);
+            std::thread::yield_now();
+        }
+    });
+    let result = operation(&sampler.sampler);
+    stopped.store(true, Ordering::Release);
+    renderer.join().unwrap();
+    result
+}
+
 #[test]
 fn playback_status_follows_count_in_section_bars_loop_and_pause() {
     let wavs = TestWavs::new();
     let mut config = wavs.track("status", 1280, 1, &[100; 8192], 0);
-    config.sections = [("Intro", 2), ("Chorus", 1)]
+    config.config.sections = [("Intro", 2), ("Chorus", 1)]
         .into_iter()
         .map(|(name, bars)| TrackSection {
             name: name.into(),
             bars,
         })
         .collect();
-    let bank = TrackBank::load([config])
-        .unwrap()
-        .with_section_count_in_before_start();
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let track = bank.id("status").unwrap();
     let mut sampler = Sampler::builder()
         .with_audio_writer(Writer(1280))
-        .with_sample_pack(pack())
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .with_track_bank(bank)
         .with_bpm(300.0)
         .build()
         .unwrap();
+    let events = sampler.listen().unwrap();
     let sender = sampler.sender();
     sender.send(SamplerMessage::SetTrack(Some(track))).unwrap();
     assert_eq!(
@@ -140,6 +168,7 @@ fn playback_status_follows_count_in_section_bars_loop_and_pause() {
     assert!(sampler.playback_status().track.is_none());
     sender.send(SamplerMessage::Start).unwrap();
     record(&mut sampler.audio[0], 1);
+    assert_eq!(events.try_recv(), Ok(SamplerEvent::Playing));
     assert_eq!(
         sampler.playback_status().track.unwrap().phase,
         TrackPhase::CountIn
@@ -149,6 +178,12 @@ fn playback_status_follows_count_in_section_bars_loop_and_pause() {
     record(&mut sampler.audio[0], 8);
     let first = sampler.playback_status().track.unwrap().section.unwrap();
     assert_eq!((first.index, first.bar, first.looping), (0, 1, false));
+    assert_eq!(
+        events.try_recv(),
+        Ok(SamplerEvent::SectionChanged {
+            section: Some((track, 0))
+        })
+    );
     record(&mut sampler.audio[0], 8);
     assert_eq!(
         sampler
@@ -165,6 +200,12 @@ fn playback_status_follows_count_in_section_bars_loop_and_pause() {
     record(&mut sampler.audio[0], 8);
     let looped = sampler.playback_status().track.unwrap().section.unwrap();
     assert_eq!((looped.index, looped.bar, looped.looping), (1, 1, true));
+    assert_eq!(
+        events.try_recv(),
+        Ok(SamplerEvent::SectionChanged {
+            section: Some((track, 1))
+        })
+    );
 
     sender.send(SamplerMessage::Pause).unwrap();
     sender.send(SamplerMessage::SetGuideVolume(0.25)).unwrap();
@@ -173,23 +214,39 @@ fn playback_status_follows_count_in_section_bars_loop_and_pause() {
     let paused = sampler.playback_status();
     assert_eq!(paused.transport, crate::sampler::TransportState::Paused);
     assert_eq!(paused.track.unwrap().section, Some(looped));
+    assert_eq!(events.try_recv(), Ok(SamplerEvent::Paused));
     let mixer = paused.mixer.unwrap();
     assert_eq!(mixer.guide_volume, 0.25);
     assert!(!mixer.guide_enabled);
 
     sender.send(SamplerMessage::Start).unwrap();
-    sender
-        .send(SamplerMessage::JumpToSectionNextBar(0))
-        .unwrap();
+    sender.send(SamplerMessage::JumpToSection(0)).unwrap();
     record(&mut sampler.audio[0], 8);
     let jumped = sampler.playback_status().track.unwrap().section.unwrap();
     assert_eq!((jumped.index, jumped.bar, jumped.looping), (0, 1, false));
+    assert_eq!(events.try_recv(), Ok(SamplerEvent::Playing));
+    assert_eq!(
+        events.try_recv(),
+        Ok(SamplerEvent::SectionJumped { index: 0 })
+    );
+    assert_eq!(
+        events.try_recv(),
+        Ok(SamplerEvent::SectionChanged {
+            section: Some((track, 0))
+        })
+    );
+    sender.send(SamplerMessage::SetTrack(None)).unwrap();
+    record(&mut sampler.audio[0], 8);
+    assert_eq!(
+        events.try_recv(),
+        Ok(SamplerEvent::SectionChanged { section: None })
+    );
 }
 
 #[test]
 fn track_toggle_waits_for_a_bar_and_restarts_the_last_selection() {
     let wavs = TestWavs::new();
-    let bank = TrackBank::load([
+    let bank = TrackBank::from_test_files([
         wavs.track("first", 1280, 1, &[100; 8192], 0),
         wavs.track("second", 1280, 1, &[200; 8192], 0),
     ])
@@ -207,9 +264,7 @@ fn track_toggle_waits_for_a_bar_and_restarts_the_last_selection() {
     sender.send(SamplerMessage::Start).unwrap();
     record(&mut sampler.audio[0], 1);
     assert_eq!(sampler.playback_status().track.unwrap().id, first);
-    sender
-        .send(SamplerMessage::SetTrackNextBar(Some(second)))
-        .unwrap();
+    sender.send(SamplerMessage::SetTrack(Some(second))).unwrap();
     record(&mut sampler.audio[0], 8);
     assert_eq!(sampler.playback_status().track.unwrap().id, second);
 
@@ -251,10 +306,12 @@ fn transposes_stereo_with_the_shared_key_at_the_original_duration() {
             })
         })
         .collect();
-    let bank = TrackBank::load([wavs.track("stereo", source_rate, 2, &pcm, -offset)]).unwrap();
+    let bank =
+        TrackBank::from_test_files([wavs.track("stereo", source_rate, 2, &pcm, -offset)]).unwrap();
     let track = bank.id("stereo").unwrap();
     let queue = SamplerMessageQueue::new();
     for message in [
+        SamplerMessage::StopGuide,
         SamplerMessage::SetKey(MusicalKey::B),
         SamplerMessage::SetTrack(Some(track)),
         SamplerMessage::SetClickVolume(0.0),
@@ -267,7 +324,8 @@ fn transposes_stereo_with_the_shared_key_at_the_original_duration() {
         .with_audio_writer(Writer(output_rate))
         .with_track_bank(bank)
         .with_bpm(300.0)
-        .with_sample_pack(pack())
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .build()
         .unwrap();
     let callback = &mut sampler.audio[0];
@@ -313,10 +371,10 @@ fn transposes_stereo_with_the_shared_key_at_the_original_duration() {
 }
 
 #[test]
-fn follows_live_bpm_on_the_next_click_without_changing_the_selected_pitch() {
+fn follows_live_bpm_on_the_next_downbeat_without_changing_the_selected_pitch() {
     let wavs = TestWavs::new();
     let rate = 48_000;
-    let source_frames = 96_000;
+    let source_frames = 192_000;
     let pcm: Vec<i16> = (0..source_frames)
         .map(|frame| {
             let phase = std::f64::consts::TAU * 440.0 * frame as f64 / f64::from(rate);
@@ -324,18 +382,20 @@ fn follows_live_bpm_on_the_next_click_without_changing_the_selected_pitch() {
         })
         .collect();
     let mut config = wavs.track("tempo", rate, 1, &pcm, 0);
-    config.bpm = 120.0;
-    let bank = TrackBank::load([config]).unwrap();
+    config.config.bpm = 120.0;
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let track = bank.id("tempo").unwrap();
     let mut sampler = Sampler::builder()
         .with_audio_writer(Writer(rate))
         .with_track_bank(bank)
         .with_bpm(90.0)
-        .with_sample_pack(pack())
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .build()
         .unwrap();
     let sender = sampler.sender();
     for message in [
+        SamplerMessage::StopGuide,
         SamplerMessage::SetKey(MusicalKey::B),
         SamplerMessage::SetTrack(Some(track)),
         SamplerMessage::SetClickVolume(0.0),
@@ -347,14 +407,14 @@ fn follows_live_bpm_on_the_next_click_without_changing_the_selected_pitch() {
     let callback = &mut sampler.audio[0];
     let mut frames = record(callback, 64);
     sender.send(SamplerMessage::SetBpm(150.0)).unwrap();
-    let first_eighth = 16_000;
-    let source_at_change = 12_000;
-    let end = first_eighth + (source_frames - source_at_change) * 4 / 5;
+    let second_bar = 128_000;
+    let source_at_change = 96_000;
+    let end = second_bar + (source_frames - source_at_change) * 4 / 5;
     frames.extend(record(
         callback,
         (end - frames.len()).div_ceil(BUFFER_FRAMES) + 1,
     ));
-    for window in [&frames[2_000..14_000], &frames[20_000..32_000]] {
+    for window in [&frames[2_000..14_000], &frames[140_000..152_000]] {
         let cycles = window
             .windows(2)
             .filter(|pair| pair[0][0] <= 0.0 && pair[1][0] > 0.0)
@@ -386,20 +446,21 @@ fn keeps_transposed_attacks_aligned_when_tempo_changes_with_a_section_jump_and_l
         }
     }
     let mut config = wavs.track("sections", rate, 1, &pcm, 0);
-    config.bpm = 300.0;
-    config.sections = ["Intro", "Verse"]
+    config.config.bpm = 300.0;
+    config.config.sections = ["Intro", "Verse"]
         .map(|name| TrackSection {
             name: name.into(),
             bars: 1,
         })
         .into();
-    let bank = TrackBank::load([config]).unwrap();
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let track = bank.id("sections").unwrap();
     let mut sampler = Sampler::builder()
         .with_audio_writer(Writer(rate))
         .with_track_bank(bank)
         .with_bpm(240.0)
-        .with_sample_pack(pack())
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .build()
         .unwrap();
     let sender = sampler.sender();
@@ -421,9 +482,9 @@ fn keeps_transposed_attacks_aligned_when_tempo_changes_with_a_section_jump_and_l
         (first_bar * 2 - frames.len()) / BUFFER_FRAMES,
     ));
     for message in [
-        SamplerMessage::JumpToSectionNextBar(1),
+        SamplerMessage::JumpToSection(1),
         SamplerMessage::SetSectionLoop(true),
-        SamplerMessage::SetBpmNextBar(375.0),
+        SamplerMessage::SetBpm(375.0),
     ] {
         sender.send(message).unwrap();
     }
@@ -453,16 +514,16 @@ fn keeps_transposed_attacks_aligned_when_tempo_changes_with_a_section_jump_and_l
 fn aligns_the_source_offset_at_start_and_keeps_clicking_after_eof() {
     let wavs = TestWavs::new();
     let mut config = wavs.track("test", 1_000, 2, &[0, 0, 4096, -4096, 8192, -8192], 201);
-    config.offset_beats = -1;
-    let bank = TrackBank::load([config]).unwrap();
+    config.config.offset_beats_till_first_bar = -1;
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let track = bank.id("test").unwrap();
     let metadata = bank.configs().next().unwrap();
     assert_eq!(
         (
             metadata.bpm,
             metadata.key,
-            metadata.offset,
-            metadata.offset_beats
+            metadata.offset_frames_till_first_beat,
+            metadata.offset_beats_till_first_bar
         ),
         (300.0, MusicalKey::A, 201, -1)
     );
@@ -473,18 +534,20 @@ fn aligns_the_source_offset_at_start_and_keeps_clicking_after_eof() {
         .with_audio_writer(Writer(1_000))
         .with_track_bank(bank)
         .with_bpm(300.0)
-        .with_mode(Mode::Hard)
-        .with_sample_pack(pack())
+        .with_click_mode(ClickMode::Hard)
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .build()
         .unwrap();
     let callback = &mut sampler.audio[0];
     assert_eq!(record(callback, 1), vec![[0.0; 2]; BUFFER_FRAMES]);
     queue.send(SamplerMessage::Start).unwrap();
-    let frames = record(callback, 1);
-    assert_eq!(frames[0], [0.625, 0.375]);
-    assert_eq!(frames[1], [0.25, -0.25]);
-    assert_eq!(frames[2], [0.0; 2]);
-    assert_eq!(frames[100], [0.5; 2]);
+    let frames = record(callback, 8);
+    assert_eq!(frames[0], [0.75; 2]);
+    assert_eq!(frames[800], [0.625, 0.375]);
+    assert_eq!(frames[801], [0.25, -0.25]);
+    assert_eq!(frames[802], [0.0; 2]);
+    assert_eq!(frames[900], [0.5; 2]);
 }
 
 #[test]
@@ -492,10 +555,11 @@ fn adjusts_track_volume_without_muting_the_click_or_holding_position() {
     let wavs = TestWavs::new();
     let mut pcm = vec![8192; BUFFER_FRAMES * 3];
     pcm[BUFFER_FRAMES * 2..].fill(16384);
-    let bank = TrackBank::load([wavs.track("test", 1_280, 1, &pcm, 0)]).unwrap();
+    let bank = TrackBank::from_test_files([wavs.track("test", 1_280, 1, &pcm, 0)]).unwrap();
     let track = bank.id("test").unwrap();
     let queue = SamplerMessageQueue::new();
     for message in [
+        SamplerMessage::StopGuide,
         SamplerMessage::SetTrackVolume(0.5),
         SamplerMessage::SetTrack(Some(track)),
         SamplerMessage::Start,
@@ -507,8 +571,9 @@ fn adjusts_track_volume_without_muting_the_click_or_holding_position() {
         .with_audio_writer(Writer(1_280))
         .with_track_bank(bank)
         .with_bpm(300.0)
-        .with_mode(Mode::Hard)
-        .with_sample_pack(pack())
+        .with_click_mode(ClickMode::Hard)
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .build()
         .unwrap();
     let sender = sampler.sender();
@@ -526,18 +591,20 @@ fn adjusts_track_volume_without_muting_the_click_or_holding_position() {
 fn negative_sample_and_beat_offsets_delay_the_track() {
     let wavs = TestWavs::new();
     let mut config = wavs.track("test", 640, 1, &[8192, 16384], -33);
-    config.offset_beats = -1;
-    let bank = TrackBank::load([config]).unwrap();
+    config.config.offset_beats_till_first_bar = -1;
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let track = bank.id("test").unwrap();
     let mut sampler = Sampler::builder()
         .with_audio_writer(Writer(1_280))
         .with_track_bank(bank)
         .with_bpm(300.0)
-        .with_mode(Mode::Hard)
-        .with_sample_pack(pack())
+        .with_click_mode(ClickMode::Hard)
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .build()
         .unwrap();
     let sender = sampler.sender();
+    sender.send(SamplerMessage::StopGuide).unwrap();
     sender.send(SamplerMessage::SetTrack(Some(track))).unwrap();
     sender.send(SamplerMessage::Start).unwrap();
     let frames = record(&mut sampler.audio[0], 3);
@@ -552,38 +619,38 @@ fn switches_restarts_and_clears_on_the_downbeat() {
     let mut second_pcm = vec![8192; 2_000];
     second_pcm[3] = 12288;
     let second = wavs.track("second", 1_000, 1, &second_pcm, 3);
-    let bank = TrackBank::load([first, second]).unwrap();
+    let bank = TrackBank::from_test_files([first, second]).unwrap();
     let first = bank.id("first").unwrap();
     let second = bank.id("second").unwrap();
     let mut sampler = Sampler::builder()
         .with_track_bank(bank)
         .with_audio_writer(Writer(1_000))
         .with_bpm(300.0)
-        .with_mode(Mode::Hard)
-        .with_sample_pack(pack())
+        .with_click_mode(ClickMode::Hard)
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .build()
         .unwrap();
     let sender = sampler.sender();
+    sender.send(SamplerMessage::StopGuide).unwrap();
     sender.send(SamplerMessage::SetTrack(Some(first))).unwrap();
-    sender
-        .send(SamplerMessage::SetTrackNextBar(Some(second)))
-        .unwrap();
-    sender.send(SamplerMessage::CountInNextBar).unwrap();
     sender.send(SamplerMessage::Start).unwrap();
     let callback = &mut sampler.audio[0];
-    let mut frames = record(callback, 7);
+    let mut frames = record(callback, 1);
+    sender.send(SamplerMessage::SetTrack(Some(second))).unwrap();
+    frames.extend(record(callback, 6));
     assert_eq!(frames[0], [0.625; 2]);
     assert_eq!(frames[799], [0.125; 2]);
     assert_eq!(frames[800], [0.75; 2]);
-    assert_eq!(frames[801], [0.0; 2]);
+    assert_eq!(frames[801], [0.25; 2]);
 
-    sender.send(SamplerMessage::SetTrackNextBar(None)).unwrap();
+    sender.send(SamplerMessage::SetTrack(None)).unwrap();
     sender.send(SamplerMessage::SetTrack(Some(second))).unwrap();
     frames.extend(record(callback, 6));
     assert_eq!(frames[1599], [0.25; 2]);
-    assert_eq!(frames[1600], [0.875; 2]);
+    assert_eq!(frames[1600], [0.75; 2]);
 
-    sender.send(SamplerMessage::SetTrackNextBar(None)).unwrap();
+    sender.send(SamplerMessage::SetTrack(None)).unwrap();
     frames.extend(record(callback, 6));
     assert_eq!(frames[2399], [0.25; 2]);
     assert_eq!(frames[2400], [0.5; 2]);
@@ -593,37 +660,40 @@ fn switches_restarts_and_clears_on_the_downbeat() {
     frames.extend(record(callback, 7));
     assert_eq!(frames[3201], [0.125; 2]);
     sender.send(SamplerMessage::SetTrack(Some(second))).unwrap();
-    sender.send(SamplerMessage::StopNextBar).unwrap();
+    sender.send(SamplerMessage::Stop).unwrap();
     frames.extend(record(callback, 6));
     assert_eq!(frames[3999], [0.125; 2]);
     assert!(frames[4000..].iter().all(|&frame| frame == [0.0; 2]));
-    sampler.wait_for_stop().unwrap();
+    assert_eq!(
+        sampler.listen().unwrap().into_iter().last(),
+        Some(SamplerEvent::Stopped)
+    );
 }
 
 #[test]
 fn resamples_the_track_and_preserves_split_click_and_guide_routes() {
     let wavs = TestWavs::new();
     let config = wavs.track("test", 640, 1, &[0, 8192, 16384], 1);
-    let bank = TrackBank::load([config]).unwrap();
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let track = bank.id("test").unwrap();
     let queue = SamplerMessageQueue::new();
-    queue
-        .send(SamplerMessage::SetTrackNextBar(Some(track)))
-        .unwrap();
     queue.send(SamplerMessage::SetClickWriter(1)).unwrap();
     queue.send(SamplerMessage::SetGuideWriter(1)).unwrap();
-    queue.send(SamplerMessage::CountInNextBar).unwrap();
+    queue.send(SamplerMessage::CountIn).unwrap();
     queue.send(SamplerMessage::Start).unwrap();
     let mut sampler = Sampler::builder()
-        .with_message_queue(queue)
+        .with_message_queue(queue.clone())
         .with_audio_writers(vec![Writer(1_280), Writer(2_560)])
         .with_track_bank(bank)
         .with_bpm(300.0)
-        .with_mode(Mode::Hard)
-        .with_sample_pack(pack())
+        .with_click_mode(ClickMode::Hard)
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .build()
         .unwrap();
-    let backing = record(&mut sampler.audio[0], 17);
+    let mut backing = record(&mut sampler.audio[0], 1);
+    queue.send(SamplerMessage::SetTrack(Some(track))).unwrap();
+    backing.extend(record(&mut sampler.audio[0], 16));
     let overlays = record(&mut sampler.audio[1], 17);
     assert_eq!(
         backing.iter().position(|&frame| frame != [0.0; 2]),
@@ -641,7 +711,7 @@ fn resamples_the_track_and_preserves_split_click_and_guide_routes() {
 #[test]
 fn reroutes_a_playing_track_on_the_next_rendered_buffer() {
     let wavs = TestWavs::new();
-    let bank = TrackBank::load([wavs.track("song", 1_000, 1, &[4096; 512], 0)]).unwrap();
+    let bank = TrackBank::from_test_files([wavs.track("song", 1_000, 1, &[4096; 512], 0)]).unwrap();
     let track = bank.id("song").unwrap();
     let mut sampler = Sampler::builder()
         .with_audio_writers(vec![Writer(1_000), Writer(1_000)])
@@ -651,6 +721,7 @@ fn reroutes_a_playing_track_on_the_next_rendered_buffer() {
         .unwrap();
     let sender = sampler.sender();
     sender.send(SamplerMessage::SetClickVolume(0.0)).unwrap();
+    sender.send(SamplerMessage::StopGuide).unwrap();
     sender.send(SamplerMessage::SetTrack(Some(track))).unwrap();
     sender.send(SamplerMessage::Start).unwrap();
     assert_eq!(
@@ -679,35 +750,36 @@ fn applies_a_live_change_on_one_downbeat_and_reports_an_invalid_jump() {
     let mut pcm = [0; 1_400];
     pcm[600..1_200].fill(8192);
     let mut config = wavs.track("song", 1_000, 1, &pcm, 0);
-    config.sections = ["Intro", "Verse"]
+    config.config.sections = ["Intro", "Verse"]
         .map(|name| TrackSection {
             name: name.into(),
             bars: 1,
         })
         .into();
-    let bank = TrackBank::load([config]).unwrap();
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let track = bank.id("song").unwrap();
     let mut sampler = Sampler::builder()
-        .with_events()
         .with_audio_writer(Writer(1_000))
         .with_track_bank(bank)
         .with_bpm(240.0)
-        .with_mode(Mode::Hard)
-        .with_sample_pack(pack())
+        .with_click_mode(ClickMode::Hard)
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .build()
         .unwrap();
-    let mut events = sampler.take_events().unwrap();
-    assert!(sampler.take_events().is_none());
+    let events = sampler.listen().unwrap();
+    assert!(sampler.listen().is_none());
     let sender = sampler.sender();
     sender.send(SamplerMessage::SetClickVolume(0.0)).unwrap();
     sender.send(SamplerMessage::StopGuide).unwrap();
     sender.send(SamplerMessage::Start).unwrap();
+    assert_eq!(events.try_recv(), Ok(SamplerEvent::Playing));
     let mut frames = record(&mut sampler.audio[0], 1);
-    let change = SamplerMessage::ApplyNextBar(NextBarChange {
+    let change = SamplerMessage::ApplyChanges(NextBarChange {
         id: 7,
         bpm: Some(300.0),
         meter: Some(Meter::SixEight),
-        mode: Some(Mode::Weighted),
+        click_mode: Some(ClickMode::Weighted),
         track: Some(TrackSelection::Select(track)),
         section: Some(SectionJump {
             index: 1,
@@ -720,20 +792,29 @@ fn applies_a_live_change_on_one_downbeat_and_reports_an_invalid_jump() {
         io::ErrorKind::WouldBlock
     );
     frames.extend(record(&mut sampler.audio[0], 6));
-    assert_eq!(events.try_recv(), None);
+    assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
     frames.extend(record(&mut sampler.audio[0], 1));
     assert_eq!(
         events.try_recv(),
-        Some(SamplerEvent::NextBarApplied { id: 7 })
+        Ok(SamplerEvent::NextBarApplied { id: 7 })
+    );
+    assert_eq!(
+        events.try_recv(),
+        Ok(SamplerEvent::SectionChanged {
+            section: Some((track, 1))
+        })
     );
     assert!(frames[..1_000].iter().all(|&frame| frame == [0.0; 2]));
     assert_eq!(frames[1_000], [0.0; 2]);
     assert!(frames[1_001][0] > 0.0);
     assert_eq!(frames[1_005], [0.25; 2]);
-    assert_eq!(sampler.controls.audio().unwrap().mode(), Mode::Weighted);
+    assert_eq!(
+        sampler.controls.audio().unwrap().click_mode(),
+        ClickMode::Weighted
+    );
 
     sender
-        .send(SamplerMessage::ApplyNextBar(NextBarChange {
+        .send(SamplerMessage::ApplyChanges(NextBarChange {
             id: 8,
             bpm: Some(240.0),
             meter: Some(Meter::FourFourEighths),
@@ -748,7 +829,7 @@ fn applies_a_live_change_on_one_downbeat_and_reports_an_invalid_jump() {
     frames.extend(record(&mut sampler.audio[0], 5));
     assert_eq!(
         events.try_recv(),
-        Some(SamplerEvent::NextBarSkipped {
+        Ok(SamplerEvent::NextBarSkipped {
             id: 8,
             reason: SectionJumpError::UnknownSection
         })
@@ -757,15 +838,18 @@ fn applies_a_live_change_on_one_downbeat_and_reports_an_invalid_jump() {
     assert_eq!(sampler.controls.audio().unwrap().meter(), Meter::SixEight);
     assert_eq!(frames[1_599..1_602], [[0.25; 2]; 3]);
 
-    sender
-        .send(SamplerMessage::JumpToSectionNextBar(0))
-        .unwrap();
+    sender.send(SamplerMessage::JumpToSection(0)).unwrap();
     frames.extend(record(&mut sampler.audio[0], 5));
     assert_eq!(
         events.try_recv(),
-        Some(SamplerEvent::SectionJumped { index: 0 })
+        Ok(SamplerEvent::SectionJumped { index: 0 })
     );
-    assert_eq!(events.take_dropped_count(), 0);
+    assert_eq!(
+        events.try_recv(),
+        Ok(SamplerEvent::SectionChanged {
+            section: Some((track, 0))
+        })
+    );
 }
 
 #[test]
@@ -774,7 +858,7 @@ fn plays_track_section_count_ins_and_resets_the_sequence_on_restart() {
     let config = wavs.track("song", 1_000, 1, &[0; 5_000], 0);
     let cue = wavs.track("verse-1", 1_000, 1, &[4096], 0);
     let cues = CueBank::load([CueConfig {
-        id: cue.id,
+        id: cue.config.id,
         path: cue.path,
     }])
     .unwrap();
@@ -790,9 +874,12 @@ fn plays_track_section_count_ins_and_resets_the_sequence_on_restart() {
         },
         verse,
     ];
-    let bank = TrackBank::load([TrackConfig {
-        sections: sections.clone(),
-        ..config
+    let bank = TrackBank::from_test_files([TestTrackConfig {
+        config: TrackConfig {
+            sections: sections.clone(),
+            ..config.config
+        },
+        path: config.path,
     }])
     .unwrap();
     let track = bank.id("song").unwrap();
@@ -801,27 +888,27 @@ fn plays_track_section_count_ins_and_resets_the_sequence_on_restart() {
 
     let queue = SamplerMessageQueue::new();
     queue.send(SamplerMessage::SetClickVolume(0.0)).unwrap();
-    queue
-        .send(SamplerMessage::SetTrackNextBar(Some(track)))
-        .unwrap();
     queue.send(SamplerMessage::Start).unwrap();
     let mut sampler = Sampler::builder()
         .with_message_queue(queue.clone())
         .with_audio_writer(Writer(1_000))
         .with_track_bank(bank)
         .with_cue_bank(cues)
-        .with_sample_pack(pack())
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .with_bpm(300.0)
-        .with_mode(Mode::Hard)
+        .with_click_mode(ClickMode::Hard)
         .build()
         .unwrap();
     let callback = &mut sampler.audio[0];
-    let mut frames = record(callback, 24);
-    queue.send(SamplerMessage::CountInNextBar).unwrap();
+    let mut frames = record(callback, 1);
+    queue.send(SamplerMessage::SetTrack(Some(track))).unwrap();
+    frames.extend(record(callback, 23));
+    queue.send(SamplerMessage::CountIn).unwrap();
     frames.extend(record(callback, 8));
     queue.send(SamplerMessage::SetTrack(Some(track))).unwrap();
     frames.extend(record(callback, 7));
-    queue.send(SamplerMessage::SetTrackNextBar(None)).unwrap();
+    queue.send(SamplerMessage::SetTrack(None)).unwrap();
     frames.extend(record(callback, 20));
     let spoken: Vec<_> = frames
         .iter()
@@ -830,7 +917,7 @@ fn plays_track_section_count_ins_and_resets_the_sequence_on_restart() {
         .collect();
     assert_eq!(
         spoken,
-        [(800, 0.125), (3200, 0.25), (4000, 0.125), (4800, 0.125)]
+        [(800, 0.125), (2400, 0.25), (3200, 0.25), (4800, 0.125)]
     );
 }
 
@@ -839,12 +926,12 @@ fn plays_a_section_count_in_before_the_configured_first_beat() {
     let wavs = TestWavs::new();
     let pcm = [vec![4096; 800], vec![8192; 1_600]].concat();
     let mut config = wavs.track("song", 1_000, 1, &pcm, 800);
-    config.sections = [TrackSection {
+    config.config.sections = [TrackSection {
         name: "Intro".into(),
         bars: 1,
     }]
     .into();
-    let bank = TrackBank::load([config]).unwrap();
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let track = bank.id("song").unwrap();
     let queue = SamplerMessageQueue::new();
     queue.send(SamplerMessage::SetClickVolume(0.0)).unwrap();
@@ -855,8 +942,9 @@ fn plays_a_section_count_in_before_the_configured_first_beat() {
         .with_audio_writer(Writer(1_000))
         .with_track_bank(bank)
         .with_bpm(300.0)
-        .with_sample_pack(pack())
-        .with_mode(Mode::Hard)
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
+        .with_click_mode(ClickMode::Hard)
         .build()
         .unwrap();
 
@@ -877,45 +965,48 @@ fn generated_count_in_aligns_the_track_anchor_to_the_next_downbeat() {
     const BAR_FRAMES: usize = 96_000;
     const BEAT_FRAMES: usize = BAR_FRAMES / 4;
     let wavs = TestWavs::new();
-    for (offset, offset_beats, has_sections, manual_count_in, count_in_start, audio_start) in [
+    for (
+        offset_frames_till_first_beat,
+        offset_beats_till_first_bar,
+        has_sections,
+        manual_count_in,
+        count_in_start,
+        audio_start,
+    ) in [
         (0, 0, true, false, 0, BAR_FRAMES),
         (23_000, 0, true, false, 0, BAR_FRAMES - 23_000),
         (23_000, 0, false, false, 0, BAR_FRAMES - 23_000),
+        (84_000, 0, true, false, 0, BAR_FRAMES - 84_000),
         (23_000, 1, true, false, 0, BAR_FRAMES - 47_000),
         (-23_000, 0, true, false, 0, BAR_FRAMES + 23_000),
         (96_000, 0, true, true, 0, 0),
         (110_000, 0, true, true, BAR_FRAMES, 2 * BAR_FRAMES - 110_000),
     ] {
-        let anchor = offset + offset_beats * BEAT_FRAMES as i64;
+        let anchor =
+            offset_frames_till_first_beat + offset_beats_till_first_bar * BEAT_FRAMES as i64;
         let mut pcm = vec![4096; anchor.max(0) as usize + BAR_FRAMES];
         if anchor > 0 {
             pcm[anchor as usize] = 8192;
         }
-        let mut config = wavs.track("generated", 48_000, 1, &pcm, offset);
-        config.bpm = 120.0;
-        config.offset_beats = offset_beats;
+        let mut config = wavs.track("generated", 48_000, 1, &pcm, offset_frames_till_first_beat);
+        config.config.bpm = 120.0;
+        config.config.offset_beats_till_first_bar = offset_beats_till_first_bar;
         if has_sections {
-            config.sections.push(TrackSection {
+            config.config.sections.push(TrackSection {
                 name: "Intro".into(),
                 bars: 2,
             });
         }
-        let bank = TrackBank::load([config])
-            .unwrap()
-            .with_generated_track_count_in();
-        let track = bank.id("generated").unwrap();
+        let bank = TrackBank::from_test_files([config]).unwrap();
         let cue = || Sample::from_samples(vec![0.25; 2]).unwrap();
         let mut sampler = Sampler::builder()
             .with_audio_writer(Writer(48_000))
             .with_track_bank(bank)
             .with_bpm(120.0)
-            .with_sample_pack(SamplePack {
-                guide_count_one: cue(),
-                guide_count_two: cue(),
-                guide_count_three: cue(),
-                guide_count_four: cue(),
-                ..pack()
-            })
+            .with_count_in_cue("one", cue())
+            .with_count_in_cue("two", cue())
+            .with_count_in_cue("three", cue())
+            .with_count_in_cue("four", cue())
             .build()
             .unwrap();
         let controller = sampler.get_controller();
@@ -924,7 +1015,7 @@ fn generated_count_in_aligns_the_track_anchor_to_the_next_downbeat() {
         if manual_count_in {
             controller
                 .play_track_with_key_and_bpm(
-                    track,
+                    "generated".into(),
                     MusicalKey::A,
                     120.0,
                     Meter::FourFourEighths,
@@ -933,7 +1024,7 @@ fn generated_count_in_aligns_the_track_anchor_to_the_next_downbeat() {
                 )
                 .unwrap();
         } else {
-            controller.play_track(track).unwrap();
+            controller.play_track("generated".into()).unwrap();
         }
         let end = audio_start.max(count_in_start + BAR_FRAMES) + 1;
         let frames = record(&mut sampler.audio[0], end.div_ceil(BUFFER_FRAMES));
@@ -955,7 +1046,7 @@ fn generated_count_in_aligns_the_track_anchor_to_the_next_downbeat() {
             assert_eq!(
                 *actual,
                 [guide + audio; 2],
-                "offset {offset}, frame {frame}"
+                "offset {offset_frames_till_first_beat}, frame {frame}"
             );
         }
         let status = sampler.playback_status().track.unwrap();
@@ -964,6 +1055,65 @@ fn generated_count_in_aligns_the_track_anchor_to_the_next_downbeat() {
             has_sections.then_some(0)
         );
     }
+}
+
+#[test]
+fn section_track_counts_in_before_its_offset_anchor() {
+    const BAR_FRAMES: usize = 96_000;
+    const OFFSET: i64 = 84_000;
+    let wavs = TestWavs::new();
+    let mut config = wavs.track(
+        "guided",
+        48_000,
+        1,
+        &vec![1_024; OFFSET as usize + BAR_FRAMES + 1],
+        OFFSET,
+    );
+    config.config.bpm = 120.0;
+    config.config.sections = vec![TrackSection {
+        name: "Intro".into(),
+        bars: 1,
+    }];
+    let bank = TrackBank::from_test_files([config]).unwrap();
+    let cue = || Sample::from_samples(vec![0.5; 2]).unwrap();
+    let count = |value| Sample::from_samples(vec![value; 2]).unwrap();
+    let cues = CueBank::from_sample(
+        CueConfig {
+            id: "intro".into(),
+            path: "intro.wav".into(),
+        },
+        cue(),
+    )
+    .unwrap();
+    let mut sampler = Sampler::builder()
+        .with_audio_writer(Writer(48_000))
+        .with_track_bank(bank)
+        .with_cue_bank(cues)
+        .with_bpm(120.0)
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
+        .with_count_in_cue("two", count(0.125))
+        .with_count_in_cue("three", count(0.1875))
+        .with_count_in_cue("four", count(0.25))
+        .build()
+        .unwrap();
+    let controller = sampler.get_controller();
+    controller.set_click_volume(0.0).unwrap();
+    controller.set_track(Some("guided".into())).unwrap();
+    controller.start().unwrap();
+
+    let frames = record(
+        &mut sampler.audio[0],
+        (BAR_FRAMES + 1).div_ceil(BUFFER_FRAMES),
+    );
+
+    assert_eq!(frames[0], [0.5; 2]);
+    assert_eq!(frames[BAR_FRAMES - OFFSET as usize - 1], [0.0; 2]);
+    assert_eq!(frames[BAR_FRAMES - OFFSET as usize], [0.03125; 2]);
+    assert_eq!(frames[24_000], [0.15625; 2]);
+    assert_eq!(frames[48_000], [0.21875; 2]);
+    assert_eq!(frames[72_000], [0.28125; 2]);
+    assert_eq!(frames[BAR_FRAMES], [0.03125; 2]);
 }
 
 #[test]
@@ -977,19 +1127,20 @@ fn loops_the_current_section_until_disabled() {
     ]
     .concat();
     let mut config = wavs.track("song", 1_000, 1, &pcm, 0);
-    config.sections = [("Intro", 1), ("Verse", 2), ("Chorus", 2)]
+    config.config.sections = [("Intro", 1), ("Verse", 2), ("Chorus", 2)]
         .map(|(name, bars)| TrackSection {
             name: name.into(),
             bars,
         })
         .into();
-    let bank = TrackBank::load([config]).unwrap();
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let track = bank.id("song").unwrap();
     let mut sampler = Sampler::builder()
         .with_track_bank(bank)
         .with_audio_writer(Writer(1_000))
         .with_bpm(300.0)
-        .with_sample_pack(pack())
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .build()
         .unwrap();
     let sender = sampler.sender();
@@ -1004,19 +1155,13 @@ fn loops_the_current_section_until_disabled() {
     frames.extend(record(callback, 12));
 
     let verse = &frames[1600..3200];
-    assert_eq!(verse[0], [0.5; 2]);
+    assert_eq!(verse[0], [0.25; 2]);
     assert_eq!(verse[1], [0.25; 2]);
-    assert_eq!(verse[800], [0.375; 2]);
-    for start in [3200, 4800] {
-        assert_eq!(frames[start - 1], [0.375; 2]);
-        assert_eq!(
-            frames[start..start + 5],
-            [0.625, 0.35546875, 0.3125, 0.26953125, 0.25].map(|sample| [sample; 2])
-        );
-        assert!(frames[start + 5..start + 1600] == verse[5..]);
-    }
-    assert_eq!(frames[6400], [0.75; 2]);
-    assert_eq!(frames[6401], [0.5; 2]);
+    assert_eq!(verse[800], [0.625; 2]);
+    assert!(frames[3200..4000].iter().all(|&frame| frame == [0.5; 2]));
+    assert_eq!(frames[4000], [0.75; 2]);
+    assert!(frames[4001..4800].iter().all(|&frame| frame == [0.5; 2]));
+    assert_eq!(&frames[3200..4000], &frames[4800..5600]);
 }
 
 #[test]
@@ -1027,46 +1172,46 @@ fn counts_in_on_the_eighth_bar_and_plays_the_entire_chorus_loop() {
         .flat_map(|bar| vec![bar * 1024; bar_frames])
         .collect();
     let mut config = wavs.track("song", 1_000, 1, &pcm, 0);
-    config.bpm = 300.0;
-    config.sections = [("Verse", 1), ("Chorus", 8), ("Ending", 1)]
+    config.config.bpm = 300.0;
+    config.config.sections = [("Verse", 1), ("Chorus", 8), ("Ending", 1)]
         .map(|(name, bars)| TrackSection {
             name: name.into(),
             bars,
         })
         .into();
-    let bank = TrackBank::load([config])
-        .unwrap()
-        .with_loop_count_in_on_final_bar();
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let track = bank.id("song").unwrap();
     let cue = wavs.track("chorus", 1_000, 1, &[8192], 0);
     let cues = CueBank::load([CueConfig {
-        id: cue.id,
+        id: cue.config.id,
         path: cue.path,
     }])
     .unwrap();
     let queue = SamplerMessageQueue::new();
     for message in [
         SamplerMessage::SetClickVolume(0.0),
-        SamplerMessage::SetTrackNextBar(Some(track)),
-        SamplerMessage::JumpToSectionNextBar(1),
+        SamplerMessage::JumpToSection(1),
         SamplerMessage::SetSectionLoop(true),
         SamplerMessage::Start,
     ] {
         queue.send(message).unwrap();
     }
     let mut sampler = Sampler::builder()
-        .with_message_queue(queue)
+        .with_message_queue(queue.clone())
         .with_audio_writer(Writer(1_000))
         .with_track_bank(bank)
         .with_cue_bank(cues)
-        .with_sample_pack(pack())
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .with_bpm(300.0)
         .build()
         .unwrap();
-    let frames = record(
+    let mut frames = record(&mut sampler.audio[0], 1);
+    queue.send(SamplerMessage::SetTrack(Some(track))).unwrap();
+    frames.extend(record(
         &mut sampler.audio[0],
-        (18 * bar_frames).div_ceil(BUFFER_FRAMES),
-    );
+        (18 * bar_frames).div_ceil(BUFFER_FRAMES) - 1,
+    ));
     assert!(frames[..bar_frames].iter().all(|&frame| frame == [0.0; 2]));
     for (bar, audio) in frames[bar_frames..18 * bar_frames]
         .chunks_exact(bar_frames)
@@ -1094,17 +1239,14 @@ fn counts_in_before_sections_and_loops_only_the_chorus_audio() {
         .flat_map(|bar| vec![bar * 512; bar_frames])
         .collect();
     let mut config = wavs.track("song", 1_000, 1, &pcm, 0);
-    config.bpm = 300.0;
-    config.sections = [("Intro", 2), ("Verse", 2), ("Chorus", 8), ("Ending", 1)]
+    config.config.bpm = 300.0;
+    config.config.sections = [("Intro", 2), ("Verse", 2), ("Chorus", 8), ("Ending", 1)]
         .map(|(name, bars)| TrackSection {
             name: name.into(),
             bars,
         })
         .into();
-    let bank = TrackBank::load([config])
-        .unwrap()
-        .with_section_count_in_before_start()
-        .with_loop_count_in_on_final_bar();
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let track = bank.id("song").unwrap();
     let cues = CueBank::load(
         [
@@ -1116,7 +1258,7 @@ fn counts_in_before_sections_and_loops_only_the_chorus_audio() {
         .map(|(id, sample)| {
             let cue = wavs.track(id, 1_000, 1, &[sample], 0);
             CueConfig {
-                id: cue.id,
+                id: cue.config.id,
                 path: cue.path,
             }
         }),
@@ -1126,7 +1268,8 @@ fn counts_in_before_sections_and_loops_only_the_chorus_audio() {
         .with_audio_writer(Writer(1_000))
         .with_track_bank(bank)
         .with_cue_bank(cues)
-        .with_sample_pack(pack())
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .with_bpm(300.0)
         .build()
         .unwrap();
@@ -1144,37 +1287,31 @@ fn counts_in_before_sections_and_loops_only_the_chorus_audio() {
     record_through_downbeat(5);
     sender.send(SamplerMessage::SetSectionLoop(true)).unwrap();
     record_through_downbeat(13);
-    sender.send(SamplerMessage::SetSectionLoop(false)).unwrap();
-    record_through_downbeat(21);
-    sender
-        .send(SamplerMessage::JumpToSectionNextBar(2))
-        .unwrap();
-    record_through_downbeat(23);
 
-    let source_bars = (0..13).chain(5..14).chain([5]);
-    for (bar, source_bar) in source_bars.enumerate() {
-        let backing = (source_bar + 1) as f32 / 64.0;
-        let guide = match bar {
-            0 => 0.125,
-            2 => 0.25,
-            4 | 12 | 22 => 0.375,
-            20 => 0.5,
-            _ => 0.0,
-        };
+    let bars = [
+        ([0.125; 2], [0.0; 2]),
+        ([0.015625; 2], [0.015625; 2]),
+        ([0.28125; 2], [0.03125; 2]),
+        ([0.046875; 2], [0.046875; 2]),
+        ([0.4375; 2], [0.0625; 2]),
+        ([0.078125; 2], [0.078125; 2]),
+        ([0.09375; 2], [0.09375; 2]),
+        ([0.109375; 2], [0.109375; 2]),
+        ([0.125; 2], [0.125; 2]),
+        ([0.140625; 2], [0.140625; 2]),
+        ([0.15625; 2], [0.15625; 2]),
+        ([0.171875; 2], [0.171875; 2]),
+        ([0.5625; 2], [0.1875; 2]),
+    ];
+    for (bar, (downbeat, backing)) in bars.into_iter().enumerate() {
         let audio = &frames[bar * bar_frames..(bar + 1) * bar_frames];
-        let (downbeat, steady_start) = match bar {
-            13 => (13.0 / 64.0, 4),
-            22 => (14.0 / 64.0, 4),
-            _ => (backing, 1),
-        };
-        assert_eq!(audio[0], [downbeat + guide; 2], "bar {bar}");
+        assert_eq!(audio[0], downbeat, "bar {bar}");
         assert!(
-            audio[steady_start..]
-                .iter()
-                .all(|&frame| frame == [backing; 2]),
+            audio[1..].iter().all(|&frame| frame == backing),
             "bar {bar}"
         );
     }
+    assert_eq!(frames[13 * bar_frames], [0.1875; 2]);
 }
 
 #[test]
@@ -1186,17 +1323,18 @@ fn loops_a_section_that_ends_at_the_end_of_the_wav() {
         .flatten()
         .collect::<Vec<_>>();
     let mut config = wavs.track("song", 500, 2, &pcm, 0);
-    config.sections = vec![TrackSection {
+    config.config.sections = vec![TrackSection {
         name: "Ending".into(),
         bars: 1,
     }];
-    let bank = TrackBank::load([config]).unwrap();
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let track = bank.id("song").unwrap();
     let mut sampler = Sampler::builder()
         .with_track_bank(bank)
         .with_audio_writer(Writer(1_000))
         .with_bpm(300.0)
-        .with_sample_pack(pack())
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .build()
         .unwrap();
     let sender = sampler.sender();
@@ -1226,28 +1364,29 @@ fn jumps_out_of_a_loop_and_can_jump_back_after_eof() {
     let cues = CueBank::load([("verse-1", 4096), ("verse", 8192)].map(|(name, sample)| {
         let cue = wavs.track(name, 1_000, 1, &[sample], 0);
         CueConfig {
-            id: cue.id,
+            id: cue.config.id,
             path: cue.path,
         }
     }))
     .unwrap();
     let pcm = [vec![4096; 800], vec![8192; 800], vec![16384; 800]].concat();
     let mut config = wavs.track("song", 1_000, 1, &pcm, 0);
-    config.bpm = 300.0;
-    config.sections = ["Intro", "VERSE_1 (repeat)", "Ending"]
+    config.config.bpm = 300.0;
+    config.config.sections = ["Intro", "VERSE_1 (repeat)", "Ending"]
         .map(|name| TrackSection {
             name: name.into(),
             bars: 1,
         })
         .into();
-    let bank = TrackBank::load([config]).unwrap();
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let track = bank.id("song").unwrap();
     let mut sampler = Sampler::builder()
         .with_track_bank(bank)
         .with_cue_bank(cues)
         .with_audio_writer(Writer(1_000))
         .with_bpm(300.0)
-        .with_sample_pack(pack())
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .build()
         .unwrap();
     let sender = sampler.sender();
@@ -1257,25 +1396,18 @@ fn jumps_out_of_a_loop_and_can_jump_back_after_eof() {
     let callback = &mut sampler.audio[0];
     let mut frames = record(callback, 1);
     sender.send(SamplerMessage::SetSectionLoop(true)).unwrap();
-    sender
-        .send(SamplerMessage::JumpToSectionNextBar(3))
-        .unwrap();
+    sender.send(SamplerMessage::JumpToSection(3)).unwrap();
     frames.extend(record(callback, 6));
-    sender
-        .send(SamplerMessage::JumpToSectionNextBar(1))
-        .unwrap();
-    sender
-        .send(SamplerMessage::JumpToSectionNextBar(2))
-        .unwrap();
+    sender.send(SamplerMessage::JumpToSection(1)).unwrap();
+    sender.send(SamplerMessage::JumpToSection(2)).unwrap();
     frames.extend(record(callback, 13));
-    sender
-        .send(SamplerMessage::JumpToSectionNextBar(1))
-        .unwrap();
+    sender.send(SamplerMessage::JumpToSection(1)).unwrap();
     frames.extend(record(callback, 19));
 
     assert_eq!(frames[0], [0.25; 2]);
     assert!(frames[1..800].iter().all(|&frame| frame == [0.0; 2]));
-    assert!(frames[800..1600].iter().all(|&frame| frame == [0.125; 2]));
+    assert_eq!(frames[800], [0.375; 2]);
+    assert!(frames[801..1600].iter().all(|&frame| frame == [0.125; 2]));
     assert_eq!(frames[1599], [0.125; 2]);
     assert_eq!(
         frames[1600..1605],
@@ -1286,7 +1418,7 @@ fn jumps_out_of_a_loop_and_can_jump_back_after_eof() {
         frames[3200..3205],
         [0.125, 0.0390625, 0.125, 0.2109375, 0.25].map(|sample| [sample; 2])
     );
-    assert_eq!(frames[4000], [0.75; 2]);
+    assert_eq!(frames[4000], [0.5; 2]);
     assert!(frames[4004..4800] == frames[1604..2400]);
 }
 
@@ -1298,34 +1430,38 @@ fn queues_a_looping_section_jump_with_track_tempo_meter_and_offset() {
     pcm[761] = 16384;
     pcm[764] = 4096;
     let mut config = wavs.track("song", 1_000, 1, &pcm, 160);
-    config.sections = ["Intro", "Verse"]
+    config.config.sections = ["Intro", "Verse"]
         .map(|name| TrackSection {
             name: name.into(),
             bars: 1,
         })
         .into();
-    let bank = TrackBank::load([config]).unwrap();
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let track = bank.id("song").unwrap();
     let messages = SamplerMessageQueue::new();
     for message in [
         SamplerMessage::SetClickVolume(0.0),
-        SamplerMessage::SetTrackNextBar(Some(track)),
-        SamplerMessage::JumpToSectionNextBar(1),
+        SamplerMessage::JumpToSection(1),
         SamplerMessage::SetSectionLoop(true),
         SamplerMessage::Start,
     ] {
         messages.send(message).unwrap();
     }
     let mut sampler = Sampler::builder()
-        .with_message_queue(messages)
+        .with_message_queue(messages.clone())
         .with_track_bank(bank)
         .with_audio_writer(Writer(1_000))
         .with_bpm(300.0)
         .with_meter(Meter::SixEight)
-        .with_sample_pack(pack())
+        .with_click_samples(click_samples())
+        .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
         .build()
         .unwrap();
-    let frames = record(&mut sampler.audio[0], 15);
+    let mut frames = record(&mut sampler.audio[0], 1);
+    messages
+        .send(SamplerMessage::SetTrack(Some(track)))
+        .unwrap();
+    frames.extend(record(&mut sampler.audio[0], 14));
     assert!(frames[..600].iter().all(|&frame| frame == [0.0; 2]));
     assert_eq!(frames[600], [0.25; 2]);
     assert_eq!(frames[601], [0.078125; 2]);
@@ -1338,42 +1474,39 @@ fn rejects_invalid_track_configuration_and_selection() {
     let wavs = TestWavs::new();
     let config = wavs.track("test", 1_000, 1, &[0], 0);
     let invalid = |err: io::Error| assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let with_config = |mut file_config: TestTrackConfig, update: fn(&mut TrackConfig)| {
+        update(&mut file_config.config);
+        file_config
+    };
     for configs in [
         vec![],
         vec![config.clone(), config.clone()],
-        vec![TrackConfig {
-            bpm: f64::NAN,
-            ..config.clone()
-        }],
-        vec![TrackConfig {
-            offset_beats: 1,
-            ..config.clone()
-        }],
-        vec![TrackConfig {
-            offset_beats: i64::MAX,
-            ..config.clone()
-        }],
-        vec![TrackConfig {
-            offset: i64::MAX,
-            offset_beats: 1,
-            ..config.clone()
-        }],
+        vec![with_config(config.clone(), |config| config.bpm = f64::NAN)],
+        vec![with_config(config.clone(), |config| {
+            config.offset_beats_till_first_bar = 1
+        })],
+        vec![with_config(config.clone(), |config| {
+            config.offset_beats_till_first_bar = i64::MAX
+        })],
+        vec![with_config(config.clone(), |config| {
+            config.offset_frames_till_first_beat = i64::MAX;
+            config.offset_beats_till_first_bar = 1;
+        })],
     ] {
-        invalid(TrackBank::load(configs).err().unwrap());
+        invalid(TrackBank::from_test_files(configs).err().unwrap());
     }
     let section = TrackSection {
         name: "Verse".into(),
         bars: 0,
     };
+    let mut invalid_sections = config.clone();
+    invalid_sections.config.sections = vec![section.clone()];
     invalid(
-        TrackBank::load([TrackConfig {
-            sections: vec![section.clone()],
-            ..config.clone()
-        }])
-        .err()
-        .unwrap(),
+        TrackBank::from_test_files([invalid_sections])
+            .err()
+            .unwrap(),
     );
-    let bank = TrackBank::load([config]).unwrap();
+    let bank = TrackBank::from_test_files([config]).unwrap();
     let sampler = Sampler::builder()
         .with_track_bank(bank)
         .with_audio_writer(Writer(1_000))
@@ -1382,7 +1515,7 @@ fn rejects_invalid_track_configuration_and_selection() {
     let sender = sampler.sender();
     invalid(
         sender
-            .send(SamplerMessage::SetTrackNextBar(Some(TrackId(1))))
+            .send(SamplerMessage::SetTrack(Some(TrackId(1))))
             .unwrap_err(),
     );
     let sampler = Sampler::builder()
@@ -1392,9 +1525,54 @@ fn rejects_invalid_track_configuration_and_selection() {
     for message in [
         SamplerMessage::SetTrack(None),
         SamplerMessage::SetSectionLoop(true),
-        SamplerMessage::JumpToSectionNextBar(0),
+        SamplerMessage::JumpToSection(0),
     ] {
         let err = sampler.sender().send(message).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
+}
+
+#[test]
+fn registers_tracks_from_samples_and_rejects_duplicate_ids() {
+    let mut sampler = Sampler::builder()
+        .with_audio_writer(Writer(1_000))
+        .build()
+        .unwrap();
+    let config = TrackConfig {
+        id: "registered".into(),
+        bpm: 120.0,
+        key: MusicalKey::A,
+        offset_frames_till_first_beat: 0,
+        offset_beats_till_first_bar: 0,
+        sections: Vec::new(),
+    };
+    let sample = Sample::from_samples(vec![0.25, 0.25]).unwrap();
+    let arrangement = TrackConfig::new("arrangement").with_sections([TrackSection {
+        name: "Verse".into(),
+        bars: 8,
+    }]);
+    with_render_pump(&mut sampler, |sampler| {
+        sampler.register_track(config.clone(), Some(sample.clone()))?;
+        sampler.register_track(arrangement, None)?;
+        sampler
+            .get_controller()
+            .set_track(Some("registered".into()))?;
+        assert_eq!(
+            sampler
+                .list_tracks()?
+                .iter()
+                .map(|config| config.id.as_str())
+                .collect::<Vec<_>>(),
+            ["registered", "arrangement"]
+        );
+        assert_eq!(
+            sampler
+                .register_track(config, Some(sample))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        Ok::<(), io::Error>(())
+    })
+    .unwrap();
 }

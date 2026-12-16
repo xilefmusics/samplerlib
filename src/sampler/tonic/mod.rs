@@ -61,7 +61,6 @@ pub enum TonicPadMessage {
     Start,
     Stop,
     Toggle,
-    NextPad,
 }
 
 impl TonicPadMessage {
@@ -106,7 +105,6 @@ impl TonicPadMessage {
             Self::Stop => (7, 0),
             Self::SetBrightness(brightness) => (8, u64::from(brightness.to_bits())),
             Self::Toggle => (9, 0),
-            Self::NextPad => (10, 0),
         };
         payload << 4 | tag
     }
@@ -132,7 +130,6 @@ impl TonicPadMessage {
             7 => Self::Stop,
             8 => Self::SetBrightness(scalar),
             9 => Self::Toggle,
-            10 => Self::NextPad,
             _ => unreachable!("invalid pad command tag"),
         }
     }

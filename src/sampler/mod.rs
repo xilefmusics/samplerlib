@@ -1,7 +1,6 @@
 mod control;
 mod cue;
 mod devices;
-mod guide;
 mod pad_worker;
 mod renderer;
 mod rt_queue;
@@ -17,7 +16,6 @@ pub use control::{
 };
 pub use cue::{CueBank, CueConfig, CueId};
 pub use devices::AudioDevice;
-pub use guide::{GuideBank, GuideConfig, GuideId, GuideSection};
 pub use scheduled::{
     NextBarChange, SamplerEvent, SamplerEventReceiver, SectionJump, SectionJumpError,
     TrackSelection,
@@ -26,12 +24,11 @@ pub use status::{
     MixerChannel, MixerStatus, PadPlaybackStatus, PlaybackStatus, TrackPhase, TrackPlaybackStatus,
     TrackSectionPosition,
 };
-pub use tonic::{
-    LoopCrossfade, MusicalKey, PadConfig, PadId, PadSampleBank, TonicPadEqConfig, TonicPadMessage,
-};
-pub use track::{TrackBank, TrackConfig, TrackId, TrackSection};
+use tonic::PadSampleBank;
+pub use tonic::{LoopCrossfade, MusicalKey, PadConfig, PadId, TonicPadEqConfig, TonicPadMessage};
+pub use track::{TrackConfig, TrackId, TrackSection};
 
-use crate::sample::{Sample, SamplePack, DEFAULT_SAMPLE_PACK};
+use crate::sample::Sample;
 use control::{validate_bpm, AudioControls, PadControls};
 #[cfg(test)]
 use devices::AudioDeviceWriter;
@@ -40,8 +37,9 @@ use pad_worker::{PadLoader, PadUpdate, PadWorker, TrackLoader, TrackUpdate};
 use renderer::{MultiWriterRenderer, Renderer, RendererLoader, RendererUpdate};
 use std::error::Error;
 use std::io;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use track::TrackBank;
 
 pub const BUFFER_FRAMES: usize = 128;
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
@@ -91,13 +89,13 @@ impl Meter {
     fn count_in_pattern(self) -> &'static [usize] {
         match self {
             Self::FourFourEighths => &[1, 0, 2, 0, 3, 0, 4, 0],
-            Self::SixEight => &[1, 2, 3, 2, 3, 3],
+            Self::SixEight => &[1, 2, 3, 4, 5, 6],
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Mode {
+pub enum ClickMode {
     Soft,
     Hard,
     #[default]
@@ -106,7 +104,6 @@ pub enum Mode {
 
 pub struct Sampler {
     controls: Arc<Controls>,
-    stop: Receiver<()>,
     events: Option<SamplerEventReceiver>,
     _pad_worker: Option<PadWorker>,
     track_loader: Option<TrackLoader>,
@@ -125,7 +122,6 @@ pub struct Sampler {
 #[derive(Default)]
 struct SamplerRegistries {
     tracks: Vec<TrackConfig>,
-    guides: Vec<GuideConfig>,
     cues: Vec<CueConfig>,
     pads: Vec<PadConfig>,
 }
@@ -161,15 +157,14 @@ impl Sampler {
             output_buffer_frames,
             bpm: 120.0,
             meter: Meter::default(),
-            mode: Mode::default(),
-            sample_pack: None,
+            click_mode: ClickMode::default(),
+            click_hard: None,
+            click_soft: None,
             pad_bank: Some(PadSampleBank::empty()),
             pad_eq: TonicPadEqConfig::default(),
             track_bank: None,
-            guide_bank: None,
             cue_bank: None,
             message_queue: None,
-            events: true,
         }
         .start()
         .map(|(sampler, _)| sampler)
@@ -198,15 +193,14 @@ impl Sampler {
             output_buffer_frames,
             bpm: 120.0,
             meter: Meter::default(),
-            mode: Mode::default(),
-            sample_pack: None,
+            click_mode: ClickMode::default(),
+            click_hard: None,
+            click_soft: None,
             pad_bank: Some(PadSampleBank::empty()),
             pad_eq: TonicPadEqConfig::default(),
             track_bank: None,
-            guide_bank: None,
             cue_bank: None,
             message_queue: None,
-            events: true,
         }
         .start()?;
         let controller = sampler.get_controller();
@@ -292,15 +286,6 @@ impl Sampler {
             .clone())
     }
 
-    pub fn list_guides(&self) -> io::Result<Vec<GuideConfig>> {
-        Ok(self
-            .registries
-            .lock()
-            .map_err(|_| io::Error::other("sampler registry poisoned"))?
-            .guides
-            .clone())
-    }
-
     pub fn list_cues(&self) -> io::Result<Vec<CueConfig>> {
         Ok(self
             .registries
@@ -326,20 +311,7 @@ impl Sampler {
             .map_err(|_| io::Error::other("pad EQ config poisoned"))
     }
 
-    pub fn wait_for_stop(self) -> Result<(), PlaybackError> {
-        self.stop.recv()?;
-        Ok(())
-    }
-
-    pub fn try_wait_for_stop(&self) -> Result<bool, PlaybackError> {
-        match self.stop.try_recv() {
-            Ok(()) => Ok(true),
-            Err(mpsc::TryRecvError::Empty) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    pub fn take_events(&mut self) -> Option<SamplerEventReceiver> {
+    pub fn listen(&mut self) -> Option<SamplerEventReceiver> {
         self.events.take()
     }
 
@@ -347,32 +319,42 @@ impl Sampler {
         queue.attach(&self.controls)
     }
 
-    pub fn set_sample_pack(&self, sample_pack: SamplePack) -> io::Result<()> {
+    pub fn register_click_hard(&self, sample: Sample) -> io::Result<()> {
+        self.register_click_sample(sample, true)
+    }
+
+    pub fn register_click_soft(&self, sample: Sample) -> io::Result<()> {
+        self.register_click_sample(sample, false)
+    }
+
+    fn register_click_sample(&self, sample: Sample, hard: bool) -> io::Result<()> {
         if self.controls.is_stopped() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "sampler has stopped",
             ));
         }
-        let has_hard_sample = sample_pack.click_hard.frames() > 0;
-        let has_soft_sample = sample_pack.click_soft.frames() > 0;
-        self.controls
-            .audio()?
-            .validate_sample_presence(has_hard_sample, has_soft_sample)?;
         let loader = self.renderer_loader.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::Unsupported, "sample updates are unavailable")
         })?;
+        let has_sample = sample.frames() > 0;
         let (response, result) = mpsc::sync_channel(1);
         loader
-            .send(RendererUpdate::SetSamplePack(sample_pack, response))
+            .send(if hard {
+                RendererUpdate::SetClickHard(sample, response)
+            } else {
+                RendererUpdate::SetClickSoft(sample, response)
+            })
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "sampler has stopped"))?;
         self.process_pending_updates();
         result
             .recv()
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "sampler has stopped"))??;
-        self.controls
-            .audio()?
-            .set_sample_presence(has_hard_sample, has_soft_sample);
+        if hard {
+            self.controls.audio()?.set_hard_sample_presence(has_sample);
+        } else {
+            self.controls.audio()?.set_soft_sample_presence(has_sample);
+        }
         Ok(())
     }
 
@@ -403,21 +385,11 @@ impl Sampler {
         Ok(())
     }
 
-    pub fn load_tracks(
-        &self,
-        configs: impl IntoIterator<Item = TrackConfig>,
-    ) -> io::Result<Vec<TrackId>> {
-        self.load_track_bank(TrackBank::load(configs)?)
+    pub fn register_track(&self, config: TrackConfig, sample: Option<Sample>) -> io::Result<()> {
+        self.add_track_bank(TrackBank::from_track(config, sample, INTERNAL_RENDER_RATE)?)
     }
 
-    pub fn register_track(&self, config: TrackConfig, sample: Sample) -> io::Result<TrackId> {
-        self.load_track_bank(TrackBank::from_sample(config, sample)?)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| io::Error::other("registered track was not added"))
-    }
-
-    pub fn load_track_bank(&self, bank: TrackBank) -> io::Result<Vec<TrackId>> {
+    fn add_track_bank(&self, bank: TrackBank) -> io::Result<()> {
         if self.controls.is_stopped() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -427,7 +399,7 @@ impl Sampler {
         let loader = self.track_loader.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
-                "runtime track loading requires an audio writer",
+                "track registration requires an audio writer",
             )
         })?;
         let configs: Vec<_> = bank.configs().cloned().collect();
@@ -448,57 +420,14 @@ impl Sampler {
         let ids = result
             .recv()
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "sampler has stopped"))??;
+        self.controls.add_track_ids(
+            configs
+                .iter()
+                .zip(ids)
+                .map(|(config, id)| (config.id.clone(), id)),
+        )?;
         registries.tracks.extend(configs);
-        Ok(ids)
-    }
-
-    pub fn load_guides(
-        &self,
-        configs: impl IntoIterator<Item = GuideConfig>,
-    ) -> io::Result<Vec<GuideId>> {
-        self.load_guide_bank(GuideBank::load(configs)?)
-    }
-
-    pub fn register_guide(&self, config: GuideConfig) -> io::Result<GuideId> {
-        self.load_guides([config])?
-            .into_iter()
-            .next()
-            .ok_or_else(|| io::Error::other("registered guide was not added"))
-    }
-
-    pub fn load_guide_bank(&self, bank: GuideBank) -> io::Result<Vec<GuideId>> {
-        if self.controls.is_stopped() {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "sampler has stopped",
-            ));
-        }
-        let loader = self.renderer_loader.as_ref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "runtime guide loading requires an audio writer",
-            )
-        })?;
-        let configs: Vec<_> = bank.configs().cloned().collect();
-        let mut registries = self
-            .registries
-            .lock()
-            .map_err(|_| io::Error::other("sampler registry poisoned"))?;
-        let cue_matcher = self
-            .cue_matcher
-            .lock()
-            .map_err(|_| io::Error::other("cue matcher poisoned"))?;
-        let addition = guide::GuideBankAddition::new(bank, cue_matcher.as_ref());
-        let (response, result) = mpsc::sync_channel(1);
-        loader
-            .send(RendererUpdate::AddGuides(addition, response))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "sampler has stopped"))?;
-        self.process_pending_updates();
-        let ids = result
-            .recv()
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "sampler has stopped"))??;
-        registries.guides.extend(configs);
-        Ok(ids)
+        Ok(())
     }
 
     pub fn load_cues(
@@ -572,22 +501,10 @@ impl Sampler {
         Ok(ids)
     }
 
-    pub fn load_pads(
-        &self,
-        configs: impl IntoIterator<Item = PadConfig>,
-    ) -> io::Result<Vec<PadId>> {
-        let loader = self.pad_loader()?;
-        let bank = PadSampleBank::load(configs)?;
-        self.send_pad_bank(loader, bank)
-    }
-
-    pub fn register_pad(&self, config: PadConfig, sample: Sample) -> io::Result<PadId> {
+    pub fn register_pad(&self, config: PadConfig, sample: Sample) -> io::Result<()> {
         let loader = self.pad_loader()?;
         let bank = PadSampleBank::from_sample(config, sample)?;
-        self.send_pad_bank(loader, bank)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| io::Error::other("registered pad was not added"))
+        self.send_pad_bank(loader, bank)
     }
 
     fn pad_loader(&self) -> io::Result<&PadLoader> {
@@ -603,7 +520,7 @@ impl Sampler {
         Ok(loader)
     }
 
-    fn send_pad_bank(&self, loader: &PadLoader, bank: PadSampleBank) -> io::Result<Vec<PadId>> {
+    fn send_pad_bank(&self, loader: &PadLoader, bank: PadSampleBank) -> io::Result<()> {
         let configs: Vec<_> = bank.configs().cloned().collect();
         let mut registries = self
             .registries
@@ -617,8 +534,14 @@ impl Sampler {
         let ids = result
             .recv()
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "sampler has stopped"))??;
+        self.controls.add_pad_ids(
+            configs
+                .iter()
+                .zip(ids)
+                .map(|(config, id)| (config.id.clone(), id)),
+        )?;
         registries.pads.extend(configs);
-        Ok(ids)
+        Ok(())
     }
 }
 
@@ -629,15 +552,14 @@ struct SamplerOptions<W> {
     output_buffer_frames: u32,
     bpm: f64,
     meter: Meter,
-    mode: Mode,
-    sample_pack: Option<SamplePack>,
+    click_mode: ClickMode,
+    click_hard: Option<Sample>,
+    click_soft: Option<Sample>,
     pad_bank: Option<PadSampleBank>,
     pad_eq: TonicPadEqConfig,
     track_bank: Option<TrackBank>,
-    guide_bank: Option<GuideBank>,
     cue_bank: Option<CueBank>,
     message_queue: Option<SamplerMessageQueue>,
-    events: bool,
 }
 
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32")))]
@@ -692,16 +614,10 @@ impl<W: BufferedStereoWriter> SamplerOptions<W> {
         };
         let min_rate = rates.iter().copied().min();
         let track_count = self.track_bank.as_ref().map_or(0, TrackBank::len);
-        let guide_count = self.guide_bank.as_ref().map_or(0, GuideBank::len);
         let cue_count = self.cue_bank.as_ref().map_or(0, CueBank::len);
         let registries = SamplerRegistries {
             tracks: self
                 .track_bank
-                .as_ref()
-                .map(|bank| bank.configs().cloned().collect())
-                .unwrap_or_default(),
-            guides: self
-                .guide_bank
                 .as_ref()
                 .map(|bank| bank.configs().cloned().collect())
                 .unwrap_or_default(),
@@ -716,6 +632,18 @@ impl<W: BufferedStereoWriter> SamplerOptions<W> {
                 .map(|bank| bank.configs().cloned().collect())
                 .unwrap_or_default(),
         };
+        let track_ids = registries
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(index, config)| (config.id.clone(), TrackId(index as u32)))
+            .collect::<Vec<_>>();
+        let pad_ids = registries
+            .pads
+            .iter()
+            .enumerate()
+            .map(|(index, config)| (config.id.clone(), PadId(index as u32)))
+            .collect::<Vec<_>>();
         let has_pad_bank = self.pad_bank.is_some();
         if track_count != 0 && min_rate.is_none_or(|rate| rate == 0) {
             return Err(io::Error::new(
@@ -742,16 +670,19 @@ impl<W: BufferedStereoWriter> SamplerOptions<W> {
             .into());
         }
         validate_bpm(self.bpm, min_rate)?;
-        let pack = self.sample_pack.as_ref().unwrap_or(&DEFAULT_SAMPLE_PACK);
         let audio_controls = min_rate
             .map(|rate| {
                 AudioControls::new(
                     rate,
                     rates.len(),
                     self.meter,
-                    self.mode,
-                    pack.click_hard.frames() > 0,
-                    pack.click_soft.frames() > 0,
+                    self.click_mode,
+                    self.click_hard
+                        .as_ref()
+                        .is_some_and(|sample| sample.frames() > 0),
+                    self.click_soft
+                        .as_ref()
+                        .is_some_and(|sample| sample.frames() > 0),
                     cue_count,
                 )
             })
@@ -763,10 +694,10 @@ impl<W: BufferedStereoWriter> SamplerOptions<W> {
             .max()
             .map(|rate| {
                 Renderer::new(
-                    pack,
+                    self.click_hard.as_ref(),
+                    self.click_soft.as_ref(),
                     rate,
                     self.track_bank,
-                    self.guide_bank,
                     self.cue_bank.as_ref(),
                 )
             })
@@ -778,10 +709,7 @@ impl<W: BufferedStereoWriter> SamplerOptions<W> {
             renderer.set_track_updates(track_updates);
             renderer.set_renderer_updates(renderer_updates);
         }
-        let (stop_sender, stop) = mpsc::channel();
-        let events = self
-            .events
-            .then(|| Arc::new(scheduled::PlaybackEvents::default()));
+        let (event_sender, events) = mpsc::channel();
         let controls = Arc::new(Controls::new(
             self.bpm,
             audio_controls,
@@ -789,10 +717,10 @@ impl<W: BufferedStereoWriter> SamplerOptions<W> {
                 .as_ref()
                 .map(|bank| PadControls::new(bank.len())),
             track_count,
-            guide_count,
-            stop_sender,
-            events.clone(),
+            event_sender,
         ));
+        controls.add_pad_ids(pad_ids)?;
+        controls.add_track_ids(track_ids)?;
         if let Some(queue) = self.message_queue {
             queue.attach(&controls)?;
         }
@@ -988,8 +916,7 @@ impl<W: BufferedStereoWriter> SamplerOptions<W> {
         Ok((
             Sampler {
                 controls,
-                stop,
-                events: events.map(|events| SamplerEventReceiver { events }),
+                events: Some(events),
                 _pad_worker: pad_worker,
                 track_loader: Some(track_loader),
                 pad_loader: has_pad_bank.then_some(pad_loader),
@@ -1073,10 +1000,6 @@ impl<P: 'static> TestSampler<P> {
     pub fn audio_playback_at(&self, writer_index: usize) -> Option<&P> {
         self.audio.get(writer_index)?.downcast_ref::<P>()
     }
-
-    pub fn wait_for_stop(self) -> Result<(), PlaybackError> {
-        self.sampler.wait_for_stop()
-    }
 }
 
 #[cfg(test)]
@@ -1102,15 +1025,15 @@ pub struct SamplerBuilder<W = AudioDeviceWriter> {
     audio_outputs: Vec<(AudioDevice, u16)>,
     bpm: f64,
     meter: Meter,
-    mode: Mode,
-    sample_pack: Option<SamplePack>,
+    click_mode: ClickMode,
+    click_hard: Option<Sample>,
+    click_soft: Option<Sample>,
     pad_bank: Option<PadSampleBank>,
     pad_eq: TonicPadEqConfig,
     track_bank: Option<TrackBank>,
-    guide_bank: Option<GuideBank>,
     cue_bank: Option<CueBank>,
+    count_in_cue_banks: Vec<CueBank>,
     message_queue: Option<SamplerMessageQueue>,
-    events: bool,
 }
 
 #[cfg(test)]
@@ -1122,15 +1045,15 @@ impl Sampler {
             audio_outputs: Vec::new(),
             bpm: 120.0,
             meter: Meter::default(),
-            mode: Mode::default(),
-            sample_pack: None,
+            click_mode: ClickMode::default(),
+            click_hard: None,
+            click_soft: None,
             pad_bank: None,
             pad_eq: TonicPadEqConfig::default(),
             track_bank: None,
-            guide_bank: None,
             cue_bank: None,
+            count_in_cue_banks: Vec::new(),
             message_queue: None,
-            events: false,
         }
     }
 }
@@ -1148,15 +1071,15 @@ impl<W> SamplerBuilder<W> {
             audio_outputs: self.audio_outputs,
             bpm: self.bpm,
             meter: self.meter,
-            mode: self.mode,
-            sample_pack: self.sample_pack,
+            click_mode: self.click_mode,
+            click_hard: self.click_hard,
+            click_soft: self.click_soft,
             pad_bank: self.pad_bank,
             pad_eq: self.pad_eq,
             track_bank: self.track_bank,
-            guide_bank: self.guide_bank,
             cue_bank: self.cue_bank,
+            count_in_cue_banks: self.count_in_cue_banks,
             message_queue: self.message_queue,
-            events: self.events,
         }
     }
 
@@ -1165,13 +1088,33 @@ impl<W> SamplerBuilder<W> {
         self
     }
 
-    pub fn with_events(mut self) -> Self {
-        self.events = true;
+    pub fn with_click_hard(mut self, sample: Sample) -> Self {
+        self.click_hard = Some(sample);
         self
     }
 
-    pub fn with_sample_pack(mut self, sample_pack: SamplePack) -> Self {
-        self.sample_pack = Some(sample_pack);
+    pub fn with_click_soft(mut self, sample: Sample) -> Self {
+        self.click_soft = Some(sample);
+        self
+    }
+
+    pub fn with_click_samples(mut self, samples: (Sample, Sample)) -> Self {
+        self.click_hard = Some(samples.0);
+        self.click_soft = Some(samples.1);
+        self
+    }
+
+    pub fn with_count_in_cue(mut self, id: &str, sample: Sample) -> Self {
+        self.count_in_cue_banks.push(
+            CueBank::from_sample(
+                CueConfig {
+                    id: id.into(),
+                    path: std::path::PathBuf::new(),
+                },
+                sample,
+            )
+            .expect("test count-in cue is valid"),
+        );
         self
     }
 
@@ -1185,13 +1128,8 @@ impl<W> SamplerBuilder<W> {
         self
     }
 
-    pub fn with_track_bank(mut self, bank: TrackBank) -> Self {
+    fn with_track_bank(mut self, bank: TrackBank) -> Self {
         self.track_bank = Some(bank);
-        self
-    }
-
-    pub fn with_guide_bank(mut self, bank: GuideBank) -> Self {
-        self.guide_bank = Some(bank);
         self
     }
 
@@ -1210,8 +1148,8 @@ impl<W> SamplerBuilder<W> {
         self
     }
 
-    pub fn with_mode(mut self, mode: Mode) -> Self {
-        self.mode = mode;
+    pub fn with_click_mode(mut self, click_mode: ClickMode) -> Self {
+        self.click_mode = click_mode;
         self
     }
 }
@@ -1219,6 +1157,15 @@ impl<W> SamplerBuilder<W> {
 #[cfg(test)]
 impl<W: BufferedStereoWriter> SamplerBuilder<W> {
     pub fn build(self) -> Result<TestSampler<W::Playback>, PlaybackError> {
+        let count_in_cue_banks = self.count_in_cue_banks;
+        let mut cue_bank = self.cue_bank;
+        for bank in count_in_cue_banks {
+            if let Some(existing) = cue_bank.as_mut() {
+                existing.append_bank(bank)?;
+            } else {
+                cue_bank = Some(bank);
+            }
+        }
         let (sampler, audio) = SamplerOptions {
             audio_writers: self.audio_writers,
             managed_device: self.managed_device,
@@ -1226,15 +1173,14 @@ impl<W: BufferedStereoWriter> SamplerBuilder<W> {
             output_buffer_frames: DEFAULT_OUTPUT_BUFFER_FRAMES,
             bpm: self.bpm,
             meter: self.meter,
-            mode: self.mode,
-            sample_pack: self.sample_pack,
+            click_mode: self.click_mode,
+            click_hard: self.click_hard,
+            click_soft: self.click_soft,
             pad_bank: self.pad_bank,
             pad_eq: self.pad_eq,
             track_bank: self.track_bank,
-            guide_bank: self.guide_bank,
-            cue_bank: self.cue_bank,
+            cue_bank,
             message_queue: self.message_queue,
-            events: self.events,
         }
         .start()?;
         Ok(TestSampler {
@@ -1260,7 +1206,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_a_loaded_guide_without_loading_a_track() {
+    fn renders_section_arrangement_without_track_audio() {
         let wavs = TestWavs::new();
         let verse = wavs.track("verse", 1_280, 1, &[8_192; 128], 0);
         let chorus = wavs.track("chorus", 1_280, 1, &[16_384; 128], 0);
@@ -1275,32 +1221,33 @@ mod tests {
             },
         ])
         .unwrap();
-        let guides = GuideBank::load([GuideConfig {
-            id: "song".into(),
-            sections: vec![
-                GuideSection {
+        let bank = TrackBank::from_track(
+            TrackConfig::new("song").with_sections([
+                TrackSection {
                     name: "Verse".into(),
                     bars: 1,
                 },
-                GuideSection {
+                TrackSection {
                     name: "Chorus".into(),
                     bars: 1,
                 },
-            ],
-        }])
+            ]),
+            None,
+            1_280,
+        )
         .unwrap();
-        let guide = guides.id("song").unwrap();
+        let track = bank.id("song").unwrap();
         let mut sampler = Sampler::builder()
             .with_audio_writer(CallbackWriter)
-            .with_mode(Mode::Hard)
-            .with_guide_bank(guides)
+            .with_click_mode(ClickMode::Hard)
+            .with_track_bank(bank)
             .with_cue_bank(cues)
-            .with_sample_pack(click_pack(vec![0.5; 2], vec![0.25; 2]))
+            .with_click_samples(click_samples(vec![0.5; 2], vec![0.25; 2]))
             .build()
             .unwrap();
         let controller = sampler.get_controller();
         controller.set_click_volume(0.0).unwrap();
-        controller.set_guide(Some(guide)).unwrap();
+        controller.set_track(Some("song".into())).unwrap();
         controller.start().unwrap();
 
         let mut rendered = Vec::new();
@@ -1318,20 +1265,86 @@ mod tests {
             })
             .map(|(index, _)| index)
             .collect();
-        assert_eq!(onsets, [0, 5_120]);
+        assert_eq!(onsets, [0, 2_560]);
         assert_eq!(rendered[0], [0.25; 2]);
-        assert_eq!(rendered[5_120], [0.5; 2]);
-        assert!(sampler.list_tracks().unwrap().is_empty());
-        assert_eq!(sampler.list_guides().unwrap().len(), 1);
-        assert_eq!(controller.playback_status().unwrap().track, None);
+        assert_eq!(rendered[2_560], [0.5; 2]);
+        assert_eq!(sampler.list_tracks().unwrap().len(), 1);
+        assert_eq!(
+            controller.playback_status().unwrap().track.unwrap().id,
+            track
+        );
     }
 
-    fn click_pack(hard: Vec<f32>, soft: Vec<f32>) -> SamplePack {
-        SamplePack {
-            click_hard: Sample::from_samples(hard).unwrap(),
-            click_soft: Sample::from_samples(soft).unwrap(),
-            ..SamplePack::default()
+    #[test]
+    fn section_cues_continue_after_the_backing_audio_ends() {
+        let wavs = TestWavs::new();
+        let verse = wavs.track("verse", 1_280, 1, &[8_192; 128], 0);
+        let chorus = wavs.track("chorus", 1_280, 1, &[16_384; 128], 0);
+        let cues = CueBank::load([
+            CueConfig {
+                id: "verse".into(),
+                path: verse.path,
+            },
+            CueConfig {
+                id: "chorus".into(),
+                path: chorus.path,
+            },
+        ])
+        .unwrap();
+        let bank = TrackBank::from_track(
+            TrackConfig::new("song").with_sections([
+                TrackSection {
+                    name: "Verse".into(),
+                    bars: 1,
+                },
+                TrackSection {
+                    name: "Chorus".into(),
+                    bars: 1,
+                },
+            ]),
+            Some(Sample::from_samples(vec![0.125; 128]).unwrap()),
+            1_280,
+        )
+        .unwrap();
+        let mut sampler = Sampler::builder()
+            .with_audio_writer(CallbackWriter)
+            .with_click_mode(ClickMode::Hard)
+            .with_track_bank(bank)
+            .with_cue_bank(cues)
+            .with_click_samples(click_samples(vec![0.5; 2], vec![0.25; 2]))
+            .build()
+            .unwrap();
+        let controller = sampler.get_controller();
+        controller.set_click_volume(0.0).unwrap();
+        controller.set_track_volume(0.0).unwrap();
+        controller.set_track(Some("song".into())).unwrap();
+        controller.start().unwrap();
+
+        let mut rendered = Vec::new();
+        let mut buffer = [[0.0; 2]; BUFFER_FRAMES];
+        for _ in 0..44 {
+            sampler.audio[0](&mut buffer);
+            rendered.extend_from_slice(&buffer);
         }
+
+        let onsets: Vec<_> = rendered
+            .iter()
+            .enumerate()
+            .filter(|(index, frame)| {
+                **frame != [0.0; 2] && (*index == 0 || rendered[*index - 1] == [0.0; 2])
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(onsets, [0, 2_560]);
+        assert_eq!(rendered[0], [0.25; 2]);
+        assert_eq!(rendered[2_560], [0.5; 2]);
+    }
+
+    fn click_samples(hard: Vec<f32>, soft: Vec<f32>) -> (Sample, Sample) {
+        (
+            Sample::from_samples(hard).unwrap(),
+            Sample::from_samples(soft).unwrap(),
+        )
     }
 
     struct RecordingWriter {
@@ -1384,6 +1397,36 @@ mod tests {
     }
 
     #[test]
+    fn registers_pads_from_samples() {
+        let sampler = Sampler::builder()
+            .with_audio_writer(RecordingWriter {
+                sample_rate: 48_000,
+                blocks: 0,
+            })
+            .with_tonic_pad_bank(PadSampleBank::empty())
+            .build()
+            .unwrap();
+        let sample = Sample::from_samples(vec![0.1; 64]).unwrap();
+        sampler
+            .register_pad(
+                PadConfig {
+                    id: "room".into(),
+                    key: MusicalKey::FSharp,
+                    loop_crossfade_frames: 0,
+                    crossfade: LoopCrossfade::EqualPower,
+                    gain_db: 0.0,
+                },
+                sample,
+            )
+            .unwrap();
+        let controller = sampler.get_controller();
+        assert!(controller.pad_status().unwrap().is_some());
+        assert_eq!(controller.pad_playing().unwrap(), Some(false));
+        controller.set_pad(Some("room".into())).unwrap();
+        assert_eq!(sampler.list_pads().unwrap()[0].id, "room");
+    }
+
+    #[test]
     fn routes_click_and_guide_to_split_or_shared_writers() {
         for guide_index in [0, 1] {
             let queue = SamplerMessageQueue::new();
@@ -1391,7 +1434,7 @@ mod tests {
             queue
                 .send(SamplerMessage::SetGuideWriter(guide_index))
                 .unwrap();
-            queue.send(SamplerMessage::CountInNextBar).unwrap();
+            queue.send(SamplerMessage::CountIn).unwrap();
             queue.send(SamplerMessage::Start).unwrap();
             let sampler = Sampler::builder()
                 .with_message_queue(queue)
@@ -1406,11 +1449,9 @@ mod tests {
                     },
                 ])
                 .with_bpm(300.0)
-                .with_mode(Mode::Hard)
-                .with_sample_pack(SamplePack {
-                    guide_count_one: Sample::from_samples(vec![0.25; 2]).unwrap(),
-                    ..click_pack(vec![0.5; 2], vec![])
-                })
+                .with_click_mode(ClickMode::Hard)
+                .with_click_samples(click_samples(vec![0.5; 2], vec![]))
+                .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
                 .build()
                 .unwrap();
 
@@ -1488,7 +1529,7 @@ mod tests {
                 sample_rate: 1_280,
                 blocks: 1,
             })
-            .with_sample_pack(click_pack([0.25, 0.0].repeat(48_000 / 40), vec![0.1; 2]))
+            .with_click_samples(click_samples([0.25, 0.0].repeat(48_000 / 40), vec![0.1; 2]))
             .with_tonic_pad_bank(bank)
             .with_message_queue(queue.clone())
             .build()
@@ -1672,7 +1713,7 @@ mod tests {
 
     #[test]
     fn queued_start_plays_with_the_selected_meter_and_samples() {
-        let sample_pack = click_pack(vec![0.75; 2], vec![0.25; 2]);
+        let samples = click_samples(vec![0.75; 2], vec![0.25; 2]);
         let bpm = 137.0;
         let sample_rate = 44_100;
 
@@ -1691,7 +1732,7 @@ mod tests {
                 })
                 .collect();
             let sampler = Sampler::builder()
-                .with_sample_pack(sample_pack.clone())
+                .with_click_samples(samples.clone())
                 .with_message_queue(queue)
                 .with_audio_writer(RecordingWriter {
                     sample_rate,
@@ -1725,7 +1766,7 @@ mod tests {
             })
             .with_bpm(400.0)
             .with_meter(Meter::SixEight)
-            .with_sample_pack(click_pack(vec![0.75; 2 * 3601], vec![0.5, -0.5]))
+            .with_click_samples(click_samples(vec![0.75; 2 * 3601], vec![0.5, -0.5]))
             .build()
             .unwrap();
 
@@ -1735,13 +1776,13 @@ mod tests {
     }
 
     #[test]
-    fn mode_selects_clicks_without_changing_subdivision_timing() {
+    fn click_mode_selects_samples_without_changing_subdivision_timing() {
         let hard = [0.75, 0.5];
         let soft = [0.25, -0.25];
-        for (mode, expected) in [
-            (Mode::Soft, [soft; 6]),
-            (Mode::Hard, [hard; 6]),
-            (Mode::Weighted, [hard, soft, soft, hard, soft, soft]),
+        for (click_mode, expected) in [
+            (ClickMode::Soft, [soft; 6]),
+            (ClickMode::Hard, [hard; 6]),
+            (ClickMode::Weighted, [hard, soft, soft, hard, soft, soft]),
         ] {
             let queue = SamplerMessageQueue::new();
             queue.send(SamplerMessage::Start).unwrap();
@@ -1753,8 +1794,8 @@ mod tests {
                 })
                 .with_bpm(75.0)
                 .with_meter(Meter::SixEight)
-                .with_sample_pack(click_pack(hard.to_vec(), soft.to_vec()))
-                .with_mode(mode)
+                .with_click_samples(click_samples(hard.to_vec(), soft.to_vec()))
+                .with_click_mode(click_mode)
                 .build()
                 .unwrap();
             let clicks: Vec<_> = sampler
@@ -1797,26 +1838,26 @@ mod tests {
         let mut sampler = Sampler::builder()
             .with_audio_writers(vec![CallbackWriter, CallbackWriter, CallbackWriter])
             .with_bpm(300.0)
-            .with_sample_pack(SamplePack {
-                guide_count_one: Sample::from_samples(vec![0.25; 2]).unwrap(),
-                ..click_pack(vec![0.5; 2], vec![0.125; 2])
-            })
+            .with_click_samples(click_samples(vec![0.5; 2], vec![0.125; 2]))
+            .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2]).unwrap())
             .build()
             .unwrap();
+        let events = sampler.listen().unwrap();
         let sender = sampler.sender();
         sender.send(SamplerMessage::SetGuideWriter(1)).unwrap();
-        sender.send(SamplerMessage::CountInNextBar).unwrap();
+        sender.send(SamplerMessage::CountIn).unwrap();
         sender.send(SamplerMessage::Start).unwrap();
         let mut buffer = [[0.0; 2]; BUFFER_FRAMES];
         for _ in 0..9 {
             sampler.audio[0](&mut buffer);
         }
-        sender.send(SamplerMessage::StopNextBar).unwrap();
+        sender.send(SamplerMessage::Stop).unwrap();
         for _ in 9..17 {
             sampler.audio[0](&mut buffer);
         }
         assert_eq!(buffer, [[0.0; 2]; BUFFER_FRAMES]);
-        assert!(sampler.stop.try_recv().is_err());
+        assert_eq!(events.try_recv(), Ok(SamplerEvent::Playing));
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
 
         for _ in 0..9 {
             sampler.audio[1](&mut buffer);
@@ -1825,7 +1866,7 @@ mod tests {
         for _ in 9..16 {
             sampler.audio[1](&mut buffer);
         }
-        assert_eq!(sampler.stop.try_recv(), Ok(()));
+        assert_eq!(events.try_recv(), Ok(SamplerEvent::Stopped));
     }
 
     #[test]
@@ -1833,15 +1874,13 @@ mod tests {
         let mut sampler = Sampler::builder()
             .with_audio_writers(vec![CallbackWriter, CallbackWriter, CallbackWriter])
             .with_bpm(300.0)
-            .with_mode(Mode::Hard)
-            .with_sample_pack(SamplePack {
-                guide_count_one: Sample::from_samples(vec![0.25; 19_200]).unwrap(),
-                ..click_pack(vec![0.5; 2], vec![])
-            })
+            .with_click_mode(ClickMode::Hard)
+            .with_click_samples(click_samples(vec![0.5; 2], vec![]))
+            .with_count_in_cue("one", Sample::from_samples(vec![0.25; 19_200]).unwrap())
             .build()
             .unwrap();
         let sender = sampler.sender();
-        sender.send(SamplerMessage::CountInNextBar).unwrap();
+        sender.send(SamplerMessage::CountIn).unwrap();
         sender.send(SamplerMessage::Start).unwrap();
 
         let mut buffers = [[[0.0; 2]; BUFFER_FRAMES]; 3];
@@ -1883,7 +1922,7 @@ mod tests {
     fn waits_for_start_without_advancing_audio() {
         let mut sampler = Sampler::builder()
             .with_audio_writer(CallbackWriter)
-            .with_sample_pack(click_pack(vec![0.75; 2], vec![0.25; 2]))
+            .with_click_samples(click_samples(vec![0.75; 2], vec![0.25; 2]))
             .build()
             .unwrap();
         let sender = sampler.sender();
@@ -1916,7 +1955,7 @@ mod tests {
 
     #[test]
     fn can_stop_before_start() {
-        let sampler = Sampler::builder()
+        let mut sampler = Sampler::builder()
             .with_audio_writer(CallbackWriter)
             .build()
             .unwrap();
@@ -1926,25 +1965,21 @@ mod tests {
             sender.send(SamplerMessage::Start).unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
-        sampler.wait_for_stop().unwrap();
+        let events = sampler.listen().unwrap();
+        assert_eq!(events.try_recv(), Ok(SamplerEvent::Stopped));
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[test]
     fn stop_next_bar_silences_audio_at_the_downbeat() {
-        for (meter, boundary, queue_before_build) in [
-            (Meter::SixEight, 1843, true),
-            (Meter::FourFourEighths, 2458, false),
-        ] {
+        for (meter, boundary) in [(Meter::SixEight, 1843), (Meter::FourFourEighths, 2458)] {
             let queue = SamplerMessageQueue::new();
-            if queue_before_build {
-                queue.send(SamplerMessage::StopNextBar).unwrap();
-            }
             let mut sampler = Sampler::builder()
                 .with_message_queue(queue.clone())
                 .with_audio_writer(CallbackWriter)
                 .with_meter(meter)
                 .with_bpm(125.0)
-                .with_sample_pack(click_pack(vec![0.75; 2], vec![0.25; 30_000]))
+                .with_click_samples(click_samples(vec![0.75; 2], vec![0.25; 30_000]))
                 .build()
                 .unwrap();
             let controls = Arc::clone(&sampler.controls);
@@ -1956,9 +1991,7 @@ mod tests {
             queue.send(SamplerMessage::Start).unwrap();
             render(&mut buffer);
             assert_eq!(buffer[0], [0.75; 2]);
-            if !queue_before_build {
-                queue.send(SamplerMessage::StopNextBar).unwrap();
-            }
+            queue.send(SamplerMessage::Stop).unwrap();
             for _ in 1..boundary / BUFFER_FRAMES {
                 render(&mut buffer);
             }
@@ -1969,7 +2002,10 @@ mod tests {
             assert!(before.iter().all(|frame| *frame == [0.25; 2]));
             assert!(after.iter().all(|frame| *frame == [0.0; 2]));
             assert!(controls.is_stopped());
-            sampler.wait_for_stop().unwrap();
+            assert_eq!(
+                sampler.listen().unwrap().into_iter().last(),
+                Some(SamplerEvent::Stopped)
+            );
         }
     }
 
@@ -1979,18 +2015,20 @@ mod tests {
         let mut sampler = Sampler::builder()
             .with_message_queue(queue.clone())
             .with_audio_writer(CallbackWriter)
-            .with_sample_pack(click_pack(vec![0.75; 2], vec![0.25; 2]))
+            .with_click_samples(click_samples(vec![0.75; 2], vec![0.25; 2]))
             .build()
             .unwrap();
         queue.send(SamplerMessage::Start).unwrap();
         let controls = Arc::clone(&sampler.controls);
         let mut frames = Vec::new();
-        let mut render_block = || {
+        let mut render_blocks = |blocks| {
             let mut buffer = [[0.0; 2]; BUFFER_FRAMES];
-            sampler.audio[0](&mut buffer);
-            frames.extend(buffer);
+            for _ in 0..blocks {
+                sampler.audio[0](&mut buffer);
+                frames.extend(buffer);
+            }
         };
-        render_block();
+        render_blocks(1);
 
         let thread_sender = queue.clone();
         std::thread::spawn(move || {
@@ -1999,7 +2037,10 @@ mod tests {
                 .send(SamplerMessage::SetMeter(Meter::SixEight))
                 .unwrap();
             thread_sender
-                .send(SamplerMessage::SetMode(Mode::Hard))
+                .send(SamplerMessage::SetClickMode(ClickMode::Hard))
+                .unwrap();
+            thread_sender
+                .send(SamplerMessage::SetClickVolume(0.5))
                 .unwrap();
             assert_eq!(
                 thread_sender
@@ -2011,23 +2052,25 @@ mod tests {
         })
         .join()
         .unwrap();
+        assert_eq!(controls.bpm(), 120.0);
+        assert_eq!(controls.audio().unwrap().meter(), Meter::FourFourEighths);
+        assert_eq!(controls.audio().unwrap().click_mode(), ClickMode::Weighted);
+        render_blocks(20);
+        assert_eq!(controls.bpm(), 300.0);
         assert_eq!(controls.audio().unwrap().meter(), Meter::SixEight);
-        render_block();
-        render_block();
-        queue.send(SamplerMessage::SetMode(Mode::Weighted)).unwrap();
-        render_block();
-        render_block();
+        assert_eq!(controls.audio().unwrap().click_mode(), ClickMode::Hard);
         queue.send(SamplerMessage::Stop).unwrap();
-        render_block();
+        render_blocks(6);
 
-        let clicks: Vec<_> = frames
-            .iter()
-            .enumerate()
-            .filter(|&(_, frame)| *frame != [0.0; 2])
-            .map(|(index, frame)| (index, frame[0]))
-            .collect();
-        assert_eq!(clicks, [(0, 0.75), (320, 0.75), (448, 0.25), (576, 0.75)]);
-        sampler.wait_for_stop().unwrap();
+        assert_eq!(frames[320], [0.125; 2]);
+        assert_eq!(frames[640], [0.375; 2]);
+        assert_eq!(frames[2560], [0.375; 2]);
+        assert_eq!(frames[2560 + 128], [0.375; 2]);
+        assert!(frames[3328..].iter().all(|&frame| frame == [0.0; 2]));
+        assert_eq!(
+            sampler.listen().unwrap().into_iter().last(),
+            Some(SamplerEvent::Stopped)
+        );
         assert_eq!(
             queue
                 .send(SamplerMessage::SetBpm(120.0))
@@ -2038,55 +2081,60 @@ mod tests {
     }
 
     #[test]
-    fn queues_settings_before_build_and_wakes_the_sampler_thread_on_stop() {
+    fn queues_settings_before_build_and_wakes_the_listener_on_stop() {
         use std::thread;
         use std::time::Duration;
 
         let queue = SamplerMessageQueue::new();
-        queue.send(SamplerMessage::SetMode(Mode::Hard)).unwrap();
-        queue.send(SamplerMessage::SetMode(Mode::Soft)).unwrap();
+        queue
+            .send(SamplerMessage::SetClickMode(ClickMode::Hard))
+            .unwrap();
+        queue
+            .send(SamplerMessage::SetClickMode(ClickMode::Soft))
+            .unwrap();
         queue.send(SamplerMessage::Start).unwrap();
         let sampler_queue = queue.clone();
         let (ready, started) = mpsc::channel();
-        let (exited, done) = mpsc::channel();
+        let (requested, request) = mpsc::channel();
         let worker = thread::spawn(move || {
-            let sampler = Sampler::builder()
-                .with_audio_writer(RecordingWriter {
-                    sample_rate: 48_000,
-                    blocks: 1,
-                })
-                .with_sample_pack(click_pack(vec![0.75; 2], vec![0.25; 2]))
+            let mut sampler = Sampler::builder()
+                .with_audio_writer(CallbackWriter)
+                .with_click_samples(click_samples(vec![0.75; 2], vec![0.25; 2]))
                 .with_message_queue(sampler_queue)
                 .build()
                 .unwrap();
-            ready.send(sampler.audio_playback().unwrap()[0]).unwrap();
-            sampler.wait_for_stop().unwrap();
-            exited.send(()).unwrap();
+            let mut buffer = [[0.0; 2]; BUFFER_FRAMES];
+            sampler.audio[0](&mut buffer);
+            ready.send((buffer[0], sampler.listen().unwrap())).unwrap();
+            request.recv_timeout(Duration::from_secs(2)).unwrap();
+            for _ in 0..20 {
+                sampler.audio[0](&mut buffer);
+            }
         });
 
-        assert_eq!(
-            started.recv_timeout(Duration::from_secs(2)).unwrap(),
-            [0.25; 2]
-        );
+        let (first_frame, events) = started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first_frame, [0.25; 2]);
+        assert_eq!(events.try_recv(), Ok(SamplerEvent::Playing));
         queue.send(SamplerMessage::Stop).unwrap();
-        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        requested.send(()).unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)),
+            Ok(SamplerEvent::Stopped)
+        );
         worker.join().unwrap();
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[test]
     fn next_bar_changes_apply_at_the_downbeat_even_inside_a_buffer() {
-        let queue = SamplerMessageQueue::new();
-        queue
-            .send(SamplerMessage::SetModeNextBar(Mode::Soft))
-            .unwrap();
         let mut sampler = Sampler::builder()
             .with_audio_writer(CallbackWriter)
-            .with_message_queue(queue.clone())
-            .with_sample_pack(click_pack(vec![0.75; 2], vec![0.25; 2]))
+            .with_click_samples(click_samples(vec![0.75; 2], vec![0.25; 2]))
             .with_bpm(125.0)
             .build()
             .unwrap();
-        queue.send(SamplerMessage::Start).unwrap();
+        let controller = sampler.get_controller();
+        controller.start().unwrap();
         let mut frames = Vec::new();
         let mut render_blocks = |blocks: usize| {
             let mut buffer = [[0.0; 2]; BUFFER_FRAMES];
@@ -2096,15 +2144,13 @@ mod tests {
             }
         };
         render_blocks(1);
-        queue.send(SamplerMessage::SetBpmNextBar(200.0)).unwrap();
-        queue.send(SamplerMessage::SetBpmNextBar(300.0)).unwrap();
-        queue
-            .send(SamplerMessage::SetMeterNextBar(Meter::SixEight))
-            .unwrap();
+        controller.set_click_mode(ClickMode::Soft).unwrap();
+        controller.set_bpm(200.0).unwrap();
+        controller.set_bpm(300.0).unwrap();
+        controller.set_meter(Meter::SixEight).unwrap();
         render_blocks(19);
-        queue
-            .send(SamplerMessage::SetModeNextBar(Mode::Hard))
-            .unwrap();
+        controller.set_click_mode(ClickMode::Hard).unwrap();
+        assert_eq!(controller.click_mode().unwrap(), ClickMode::Soft);
         render_blocks(6);
 
         let clicks: Vec<_> = frames
@@ -2143,26 +2189,26 @@ mod tests {
             ),
             (
                 Meter::SixEight,
-                &[0.0625, 0.125, 0.1875, 0.125, 0.1875, 0.1875][..],
+                &[0.0625, 0.125, 0.1875, 0.25, 0.3125, 0.375][..],
                 true,
             ),
         ] {
             let queue = SamplerMessageQueue::new();
             if queued_before_build {
-                queue.send(SamplerMessage::CountInNextBar).unwrap();
+                queue.send(SamplerMessage::CountIn).unwrap();
             }
             let mut sampler = Sampler::builder()
                 .with_message_queue(queue.clone())
                 .with_audio_writer(CallbackWriter)
                 .with_bpm(125.0)
-                .with_mode(Mode::Hard)
-                .with_sample_pack(SamplePack {
-                    guide_count_one: Sample::from_samples(vec![0.0625; 2]).unwrap(),
-                    guide_count_two: Sample::from_samples(vec![0.125; 2]).unwrap(),
-                    guide_count_three: Sample::from_samples(vec![0.1875; 2]).unwrap(),
-                    guide_count_four: Sample::from_samples(vec![0.25; 2]).unwrap(),
-                    ..click_pack(vec![0.5; 2], vec![0.25; 2])
-                })
+                .with_click_mode(ClickMode::Hard)
+                .with_click_samples(click_samples(vec![0.5; 2], vec![0.25; 2]))
+                .with_count_in_cue("one", Sample::from_samples(vec![0.0625; 2]).unwrap())
+                .with_count_in_cue("two", Sample::from_samples(vec![0.125; 2]).unwrap())
+                .with_count_in_cue("three", Sample::from_samples(vec![0.1875; 2]).unwrap())
+                .with_count_in_cue("four", Sample::from_samples(vec![0.25; 2]).unwrap())
+                .with_count_in_cue("five", Sample::from_samples(vec![0.3125; 2]).unwrap())
+                .with_count_in_cue("six", Sample::from_samples(vec![0.375; 2]).unwrap())
                 .build()
                 .unwrap();
             queue.send(SamplerMessage::Start).unwrap();
@@ -2172,11 +2218,9 @@ mod tests {
             render(&mut buffer);
             let mut frames = buffer.to_vec();
             if !queued_before_build {
-                sender.send(SamplerMessage::CountInNextBar).unwrap();
+                sender.send(SamplerMessage::CountIn).unwrap();
             }
-            queue
-                .send(SamplerMessage::SetMeterNextBar(next_meter))
-                .unwrap();
+            queue.send(SamplerMessage::SetMeter(next_meter)).unwrap();
             for _ in 1..60 {
                 render(&mut buffer);
                 frames.extend(buffer);
@@ -2214,21 +2258,18 @@ mod tests {
             ),
             (
                 Meter::SixEight,
-                &[0.375, 0.125, 0.1875, 0.125, 0.1875, 0.1875][..],
+                &[0.375, 0.125, 0.1875, 0.25, 0.3125, 0.375][..],
                 false,
             ),
         ] {
             let bank = test_cues(&wavs);
             let intro = bank.id("intro").unwrap();
-            let section = SamplerMessage::CountInSectionNextBar(intro);
+            let section = SamplerMessage::CountInSection(intro);
             let messages = SamplerMessageQueue::new();
-            messages.send(SamplerMessage::CountInNextBar).unwrap();
+            messages.send(SamplerMessage::CountIn).unwrap();
             if queued_before_build {
                 messages.send(section).unwrap();
             }
-            messages
-                .send(SamplerMessage::SetMeterNextBar(next_meter))
-                .unwrap();
             messages.send(SamplerMessage::SetGuideWriter(1)).unwrap();
             messages.send(SamplerMessage::SetGuideVolume(0.5)).unwrap();
             let mut sampler = Sampler::builder()
@@ -2236,14 +2277,13 @@ mod tests {
                 .with_cue_bank(bank)
                 .with_audio_writers(vec![CallbackWriter, CallbackWriter])
                 .with_bpm(125.0)
-                .with_mode(Mode::Hard)
-                .with_sample_pack(SamplePack {
-                    guide_count_one: Sample::from_samples(vec![0.0625; 2]).unwrap(),
-                    guide_count_two: Sample::from_samples(vec![0.125; 2]).unwrap(),
-                    guide_count_three: Sample::from_samples(vec![0.1875; 2]).unwrap(),
-                    guide_count_four: Sample::from_samples(vec![0.25; 2]).unwrap(),
-                    ..click_pack(vec![0.5; 2], vec![])
-                })
+                .with_click_mode(ClickMode::Hard)
+                .with_click_samples(click_samples(vec![0.5; 2], vec![]))
+                .with_count_in_cue("two", Sample::from_samples(vec![0.125; 2]).unwrap())
+                .with_count_in_cue("three", Sample::from_samples(vec![0.1875; 2]).unwrap())
+                .with_count_in_cue("four", Sample::from_samples(vec![0.25; 2]).unwrap())
+                .with_count_in_cue("five", Sample::from_samples(vec![0.3125; 2]).unwrap())
+                .with_count_in_cue("six", Sample::from_samples(vec![0.375; 2]).unwrap())
                 .build()
                 .unwrap();
             let sender = sampler.sender();
@@ -2252,8 +2292,11 @@ mod tests {
             let mut guide = [[0.0; 2]; BUFFER_FRAMES];
             let mut spoken = Vec::new();
             for block in 0..60 {
-                if block == 1 && !queued_before_build {
-                    sender.send(section).unwrap();
+                if block == 1 {
+                    sender.send(SamplerMessage::SetMeter(next_meter)).unwrap();
+                    if !queued_before_build {
+                        sender.send(section).unwrap();
+                    }
                 }
                 sampler.audio[0](&mut click);
                 sampler.audio[1](&mut guide);
@@ -2315,14 +2358,14 @@ mod tests {
         assert_eq!(
             sampler
                 .sender()
-                .send(SamplerMessage::CountInSectionNextBar(intro))
+                .send(SamplerMessage::CountInSection(intro))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::Unsupported
         );
 
         let messages = SamplerMessageQueue::new();
-        let unknown = SamplerMessage::CountInSectionNextBar(CueId(1));
+        let unknown = SamplerMessage::CountInSection(CueId(1));
         messages.send(unknown).unwrap();
         let result = Sampler::builder()
             .with_message_queue(messages)
@@ -2344,16 +2387,14 @@ mod tests {
     fn click_volume_and_guide_controls_apply_independently_to_playing_samples() {
         let queue = SamplerMessageQueue::new();
         queue.send(SamplerMessage::SetClickVolume(0.5)).unwrap();
-        queue.send(SamplerMessage::CountInNextBar).unwrap();
+        queue.send(SamplerMessage::CountIn).unwrap();
         queue.send(SamplerMessage::Start).unwrap();
         let mut sampler = Sampler::builder()
             .with_message_queue(queue.clone())
             .with_audio_writer(CallbackWriter)
             .with_bpm(150.0)
-            .with_sample_pack(SamplePack {
-                guide_count_one: Sample::from_samples(vec![0.25; 2 * 19_200]).unwrap(),
-                ..click_pack(vec![0.5; 2 * 9600], vec![0.25; 2])
-            })
+            .with_click_samples(click_samples(vec![0.5; 2 * 9600], vec![0.25; 2]))
+            .with_count_in_cue("one", Sample::from_samples(vec![0.25; 2 * 19_200]).unwrap())
             .build()
             .unwrap();
         let sender = sampler.sender();
@@ -2438,17 +2479,15 @@ mod tests {
                 sample_rate: 10,
                 blocks: 0,
             })
-            .with_sample_pack(click_pack(vec![0.75; 2], Vec::new()))
-            .with_mode(Mode::Hard)
+            .with_click_samples(click_samples(vec![0.75; 2], Vec::new()))
+            .with_click_mode(ClickMode::Hard)
             .build()
             .unwrap();
         let sender = sampler.sender();
 
         for message in [
             SamplerMessage::SetBpm(400.0),
-            SamplerMessage::SetMode(Mode::Soft),
-            SamplerMessage::SetBpmNextBar(400.0),
-            SamplerMessage::SetModeNextBar(Mode::Soft),
+            SamplerMessage::SetClickMode(ClickMode::Soft),
         ] {
             assert_eq!(
                 sender.send(message).unwrap_err().kind(),
@@ -2456,6 +2495,9 @@ mod tests {
             );
         }
         assert_eq!(sampler.controls.bpm(), 120.0);
-        assert_eq!(sampler.controls.audio().unwrap().mode(), Mode::Hard);
+        assert_eq!(
+            sampler.controls.audio().unwrap().click_mode(),
+            ClickMode::Hard
+        );
     }
 }

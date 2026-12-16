@@ -4,13 +4,18 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use samplerlib::algorithms::{
     process_voice_cue, BeatOffsetStreamAnalyzer, BpmStreamAnalyzer, DetectBeatOffsetConfig,
     DetectBpmConfig, DetectMusicalKeyConfig, MusicalKeyStreamAnalyzer, PcmSampleSource,
     ProcessVoiceCueConfig,
 };
 use samplerlib::sample::AudioChunkReader;
+use samplerlib::sample::Sample;
+use samplerlib::sampler::{
+    ClickMode, LoopCrossfade, Meter, MusicalKey, PadConfig, Sampler, SamplerController,
+    TrackConfig, TrackSection,
+};
 
 const STREAM_CHUNK_SAMPLES: usize = 4_096;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -19,7 +24,7 @@ static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[command(
     name = "samplerlib",
     version,
-    about = "Run audio algorithms on audio files"
+    about = "Run audio algorithms or start sampler playback"
 )]
 struct Args {
     #[command(subcommand)]
@@ -64,6 +69,125 @@ enum Command {
         )]
         preset: CuePreset,
     },
+    #[command(about = "Start sampler playback from optional audio sources")]
+    Play(PlayOptions),
+}
+
+#[derive(Debug, ClapArgs)]
+struct PlayOptions {
+    #[arg(
+        long,
+        value_name = "SAMPLE",
+        action = clap::ArgAction::Set,
+        help = "Hard click sample"
+    )]
+    click_hard: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "SAMPLE",
+        action = clap::ArgAction::Set,
+        help = "Soft click sample"
+    )]
+    click_soft: Option<PathBuf>,
+    #[arg(long, value_name = "SAMPLE", help = "Pad sample to loop")]
+    pad: Option<PathBuf>,
+    #[arg(long, value_enum, help = "Root key of the pad sample")]
+    pad_key: Option<CliKey>,
+    #[arg(long, value_name = "AUDIO_FILE", help = "Backing track WAV or MP3")]
+    track: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "JSON_FILE",
+        help = "Guide ID and section arrangement JSON"
+    )]
+    guide_json: Option<PathBuf>,
+    #[arg(long, value_name = "CUEBANK_FILE", help = "Spoken guide cue bank")]
+    cuebank: Option<PathBuf>,
+    #[arg(
+        long,
+        default_value_t = 120.0,
+        help = "Sampler tempo in beats per minute"
+    )]
+    bpm: f64,
+    #[arg(long, value_enum, help = "Target key for the pad or track")]
+    key: Option<CliKey>,
+    #[arg(long, help = "Track source tempo in beats per minute")]
+    track_bpm: Option<f64>,
+    #[arg(long, value_enum, help = "Track source key")]
+    track_key: Option<CliKey>,
+    #[arg(
+        long,
+        value_name = "FRAMES",
+        help = "Signed frame offset from the first beat in the track"
+    )]
+    track_offset_frames_till_first_beat: Option<i64>,
+    #[arg(
+        long,
+        value_name = "BEATS",
+        help = "Signed whole-beat offset from the first bar in the track"
+    )]
+    track_offset_beats_till_first_bar: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliKey {
+    C,
+    #[value(alias = "db", alias = "c#")]
+    CSharp,
+    D,
+    #[value(alias = "eb", alias = "d#")]
+    DSharp,
+    E,
+    F,
+    #[value(alias = "gb", alias = "f#")]
+    FSharp,
+    G,
+    #[value(alias = "ab", alias = "g#")]
+    GSharp,
+    A,
+    #[value(alias = "bb", alias = "a#")]
+    ASharp,
+    B,
+}
+
+impl From<CliKey> for MusicalKey {
+    fn from(key: CliKey) -> Self {
+        match key {
+            CliKey::C => Self::C,
+            CliKey::CSharp => Self::CSharp,
+            CliKey::D => Self::D,
+            CliKey::DSharp => Self::DSharp,
+            CliKey::E => Self::E,
+            CliKey::F => Self::F,
+            CliKey::FSharp => Self::FSharp,
+            CliKey::G => Self::G,
+            CliKey::GSharp => Self::GSharp,
+            CliKey::A => Self::A,
+            CliKey::ASharp => Self::ASharp,
+            CliKey::B => Self::B,
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GuideJson {
+    id: String,
+    sections: Vec<GuideSectionJson>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GuideSectionJson {
+    name: String,
+    bars: u32,
+}
+
+impl From<GuideJson> for TrackConfig {
+    fn from(guide: GuideJson) -> Self {
+        Self::new(guide.id).with_sections(guide.sections.into_iter().map(|section| TrackSection {
+            name: section.name,
+            bars: section.bars,
+        }))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
@@ -84,7 +208,203 @@ fn main() -> Result<(), Box<dyn Error>> {
             output,
             preset,
         } => run_process_voice_cue(&input, &output, preset),
+        Command::Play(options) => run_play(options),
     }
+}
+
+fn run_play(options: PlayOptions) -> Result<(), Box<dyn Error>> {
+    let mut sampler = Sampler::new().map_err(|error| io::Error::other(error.to_string()))?;
+    let events = sampler
+        .listen()
+        .ok_or_else(|| io::Error::other("sampler event receiver is unavailable"))?;
+    let controller = sampler.get_controller();
+
+    // click
+    if let Some(path) = options.click_hard.as_deref() {
+        sampler.register_click_hard(load_sample(path)?)?;
+    }
+    if let Some(path) = options.click_soft.as_deref() {
+        sampler.register_click_soft(load_sample(path)?)?;
+    }
+    controller.set_click_volume(1.0)?;
+    controller.set_click_mode(ClickMode::Weighted)?;
+
+    // cue
+    if let Some(path) = options.cuebank.as_deref() {
+        sampler.register_cue_bank(samplerlib::cuebank::CueBank::load_from_file(path, 48_000)?)?;
+    }
+
+    println!("loaded cues:");
+    for cue in sampler.list_cues()? {
+        println!("- {0}", cue.id)
+    }
+
+    // track + guide
+    let arrangement = options
+        .guide_json
+        .as_deref()
+        .map(load_guide_json)
+        .transpose()?;
+    let sample = options.track.as_deref().map(load_sample).transpose()?;
+    if sample.is_some() || arrangement.is_some() {
+        let config = match (arrangement, options.track.as_deref()) {
+            (Some(mut config), Some(_)) => {
+                config.id = "audio".to_string();
+                config.bpm = options.track_bpm.ok_or("No track bpm")?;
+                config.key = options
+                    .track_key
+                    .map(MusicalKey::from)
+                    .ok_or("No track key")?;
+                config.offset_frames_till_first_beat = options
+                    .track_offset_frames_till_first_beat
+                    .ok_or("No track_offset_frames_till_first_beat")?;
+                config.offset_beats_till_first_bar = options
+                    .track_offset_beats_till_first_bar
+                    .ok_or("No track_offset_beats_till_first_bar")?;
+                config
+            }
+            (Some(config), None) => config,
+            (None, Some(path)) => TrackConfig::new(
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or("No filename")?,
+            )
+            .with_bpm(options.track_bpm.ok_or("No track bpm")?)
+            .with_key(
+                options
+                    .track_key
+                    .map(MusicalKey::from)
+                    .ok_or("No track key")?,
+            )
+            .with_offset(
+                options
+                    .track_offset_frames_till_first_beat
+                    .ok_or("No track_offset_frames_till_first_beat")?,
+                options
+                    .track_offset_beats_till_first_bar
+                    .ok_or("No track_offset_beats_till_first_bar")?,
+            ),
+            (None, None) => unreachable!(),
+        };
+        sampler.register_track(config, sample)?;
+    }
+
+    println!("loaded tracks:");
+    for track in sampler.list_tracks()? {
+        println!("- {0}", track.id);
+        controller.set_track(Some(track.id))?;
+        controller.set_track_volume(0.8)?;
+        controller.set_guide_volume(0.8)?;
+    }
+
+    // pad
+    if let Some(path) = options.pad.as_deref() {
+        let sample = load_sample(path)?;
+        sampler.register_pad(
+            PadConfig {
+                id: "warm".to_string(),
+                key: options.pad_key.map(MusicalKey::from).ok_or("No pad key")?,
+                loop_crossfade_frames: 49965,
+                crossfade: LoopCrossfade::EqualPower,
+                gain_db: 7.0,
+            },
+            sample,
+        )?;
+    }
+
+    println!("loaded pads:");
+    for pad in sampler.list_pads()? {
+        println!("- {0}", pad.id);
+        controller.set_pad(Some(pad.id))?;
+        controller.start_pad()?;
+        controller.set_pad_volume(0.2)?;
+        controller.set_pad_brightness(0.4)?;
+        controller.set_pad_attack(5000.0)?;
+        controller.set_pad_release(5000.0)?;
+    }
+
+    controller.set_bpm(options.bpm)?;
+
+    if let Some(key) = options.key.map(MusicalKey::from) {
+        controller.set_key(key)?;
+    }
+
+    controller.set_meter(Meter::FourFourEighths)?;
+    controller.start()?;
+
+    println!("audio devices:");
+    for (idx, device) in sampler.list_audio_devices()?.iter().enumerate() {
+        println!("- {0}", device.name());
+        controller.set_click_writer(idx)?;
+        controller.set_pad_writer(idx)?;
+        controller.set_guide_writer(idx)?;
+        controller.set_track_writer(idx)?;
+    }
+
+    print_playback_status(&controller)?;
+    for event in events {
+        eprintln!("sampler event: {event:?}");
+    }
+    Ok(())
+}
+
+fn print_playback_status(controller: &SamplerController) -> io::Result<()> {
+    println!(
+        "pad(attack={0:?}, release={1:?}, brightness={2:?}, volume={3:?}, playing={4:?})",
+        controller.pad_attack()?,
+        controller.pad_release()?,
+        controller.pad_brightness()?,
+        controller.pad_volume()?,
+        controller.pad_playing()?
+    );
+    println!(
+        "guide(volume={0:?}, enabled={1:?})",
+        controller.guide_volume()?,
+        controller.guide_enabled()?
+    );
+    println!(
+        "click(volume={0:?}, mode={1:?})",
+        controller.click_volume()?,
+        controller.click_mode()?
+    );
+    println!(
+        "track(volume={0:?}, count={1:?}, toggle_pending={2:?})",
+        controller.track_volume()?,
+        controller.track_count()?,
+        controller.track_toggle_pending()?
+    );
+    println!(
+        "general(bpm={0:?}, key={1:?}, meter={2:?})",
+        controller.bpm()?,
+        controller.key()?,
+        controller.meter()?
+    );
+
+    Ok(())
+}
+
+fn load_sample(path: &Path) -> io::Result<Sample> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    if extension.eq_ignore_ascii_case("wav") {
+        Ok(Sample::load_from_wave(path)?)
+    } else if extension.eq_ignore_ascii_case("mp3") {
+        Ok(Sample::load_from_mp3(path)?)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: expected a WAV or MP3 file", path.display()),
+        ))
+    }
+}
+
+fn load_guide_json(path: &Path) -> io::Result<TrackConfig> {
+    let bytes = fs::read(path)?;
+    let guide = serde_json::from_slice::<GuideJson>(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(guide.into())
 }
 
 fn run_bpm(path: &Path) -> Result<(), Box<dyn Error>> {
@@ -412,6 +732,30 @@ impl Drop for PcmSpool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guide_json_maps_to_a_track_arrangement_with_named_sections() {
+        let guide = serde_json::from_str::<GuideJson>(
+            r#"{"id":"song","sections":[{"name":"Verse","bars":8}]}"#,
+        )
+        .unwrap();
+        let config = TrackConfig::from(guide);
+        assert_eq!(config.id, "song");
+        assert_eq!(
+            config.sections,
+            vec![TrackSection {
+                name: "Verse".into(),
+                bars: 8,
+            }]
+        );
+    }
+
+    #[test]
+    fn cli_keys_map_to_sampler_keys() {
+        assert_eq!(MusicalKey::from(CliKey::C), MusicalKey::C);
+        assert_eq!(MusicalKey::from(CliKey::FSharp), MusicalKey::FSharp);
+        assert_eq!(MusicalKey::from(CliKey::ASharp), MusicalKey::ASharp);
+    }
 
     #[test]
     fn wav_decode_feeds_bounded_mono_chunks() {

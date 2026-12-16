@@ -129,26 +129,24 @@ impl PadEngine {
             .samples
             .iter()
             .map(|sample| {
-                let source = f64::from(sample.config.source_sample_rate);
+                let source = f64::from(sample.rate);
                 let mut kernel_bound = 1.0_f64;
                 let pitches = MusicalKey::ALL.map(|key| {
-                    let semitones = key.semitones_from(sample.config.root_key);
+                    let semitones = key.semitones_from(sample.config.key);
                     let pitch_ratio = 2.0_f64.powf(f64::from(semitones) / 12.0);
                     let source_speed = pitch_ratio * source;
                     let bandwidth_ratio = source_speed / f64::from(bandwidth_rate);
                     let kernel = (bandwidth_ratio > 1.0 || bandwidth_rate < rate).then(|| {
-                        let index = *cache
-                            .entry((sample.config.source_sample_rate, semitones))
-                            .or_insert_with(|| {
-                                let index = kernels.len();
-                                let cutoff = if bandwidth_ratio > 1.0 {
-                                    0.90 / bandwidth_ratio
-                                } else {
-                                    1.0
-                                };
-                                kernels.push(Kernel::new(cutoff));
-                                index
-                            });
+                        let index = *cache.entry((sample.rate, semitones)).or_insert_with(|| {
+                            let index = kernels.len();
+                            let cutoff = if bandwidth_ratio > 1.0 {
+                                0.90 / bandwidth_ratio
+                            } else {
+                                1.0
+                            };
+                            kernels.push(Kernel::new(cutoff));
+                            index
+                        });
                         kernel_bound = kernel_bound.max(kernels[index].peak_bound);
                         index
                     });
@@ -173,7 +171,7 @@ impl PadEngine {
         }
         let selected = Selection {
             pad: PadId(0),
-            key: bank.samples[0].config.root_key,
+            key: bank.samples[0].config.key,
         };
         Self {
             bank,
@@ -250,10 +248,6 @@ impl PadEngine {
             TonicPadMessage::Start => self.set_playing(true),
             TonicPadMessage::Stop => self.set_playing(false),
             TonicPadMessage::Toggle => self.set_playing(!self.playing),
-            TonicPadMessage::NextPad => {
-                let next = (self.selected.pad.0 as usize + 1) % self.bank.len();
-                self.selected.pad = PadId(next as u32);
-            }
         }
     }
 
@@ -324,13 +318,12 @@ impl PadEngine {
                 frames(self.rate, self.release_ms),
             );
         }
-        let sample = &self.bank.samples[self.selected.pad.0 as usize];
         let mut gain = Ramp::new(0.0);
         gain.retarget(1.0, frames(self.rate, self.attack_ms));
         self.voices[index] = Some(Voice {
             selection: self.selected,
             cursor: Cursor {
-                position: sample.config.sample_start as f64,
+                position: 0.0,
                 wrapped: false,
             },
             gain,
@@ -407,22 +400,21 @@ impl Cursor {
     }
 
     fn tap(&self, sample: &PadSample, frame: i64) -> [f32; 2] {
-        let config = &sample.config;
-        let end = config.loop_end as i64;
-        let repeat = (config.loop_start + config.loop_crossfade_frames) as i64;
+        let end = sample.pcm.len() as i64 / 2;
+        let repeat = sample.config.loop_crossfade_frames as i64;
         let frame = if frame >= end || (self.wrapped && frame < repeat) {
             repeat + (frame - repeat).rem_euclid(end - repeat)
         } else {
-            frame.max(config.sample_start as i64)
+            frame.max(0)
         };
         sample.frame(frame as usize)
     }
 
     fn advance(&mut self, sample: &PadSample, increment: f64) {
         self.position += increment;
-        let end = sample.config.loop_end as f64;
+        let end = sample.pcm.len() as f64 / 2.0;
         if self.position >= end {
-            let repeat = (sample.config.loop_start + sample.config.loop_crossfade_frames) as f64;
+            let repeat = sample.config.loop_crossfade_frames as f64;
             self.position = repeat + (self.position - end) % (end - repeat);
             self.wrapped = true;
         }

@@ -23,7 +23,7 @@ fn constant_engine(rate: u32) -> PadEngine {
 }
 
 #[test]
-fn cycles_pad_sounds_without_changing_key_brightness_or_transport() {
+fn selects_pads_without_changing_key_brightness_or_transport() {
     let mut engine = constant_engine(48_000);
     engine.apply(TonicPadMessage::SetKey(MusicalKey::D));
     engine.apply(TonicPadMessage::SetBrightness(0.25));
@@ -31,7 +31,7 @@ fn cycles_pad_sounds_without_changing_key_brightness_or_transport() {
     engine.render();
 
     for id in [PadId(1), PadId(0)] {
-        engine.apply(TonicPadMessage::NextPad);
+        engine.apply(TonicPadMessage::SetPad(id));
         let status = engine.playback_status();
         assert_eq!(status.id, id);
         assert_eq!(status.key, MusicalKey::D);
@@ -40,7 +40,7 @@ fn cycles_pad_sounds_without_changing_key_brightness_or_transport() {
     }
 
     engine.apply(TonicPadMessage::Stop);
-    engine.apply(TonicPadMessage::NextPad);
+    engine.apply(TonicPadMessage::SetPad(PadId(1)));
     assert!(!engine.playback_status().playing);
     assert_eq!(engine.playback_status().id, PadId(1));
 }
@@ -70,7 +70,7 @@ fn computes_all_f_sharp_transpositions_and_source_rate_ratios() {
 
 #[test]
 fn interpolates_both_channels_with_the_same_fraction() {
-    let config = test_config(1000, 4);
+    let config = test_config();
     let pcm = vec![0.0, 0.0, 0.25, -0.5, 0.5, -1.0, 0.25, -0.5];
     let sample = PadSample::new(&config, 1000, 2, pcm).unwrap();
     let mut cursor = Cursor {
@@ -88,9 +88,7 @@ fn interpolates_both_channels_with_the_same_fraction() {
 #[test]
 fn blends_both_curves_and_wraps_after_the_overlap() {
     for crossfade in [LoopCrossfade::Linear, LoopCrossfade::EqualPower] {
-        let mut config = test_config(1000, 12);
-        config.loop_start = 2;
-        config.loop_end = 10;
+        let mut config = test_config();
         config.loop_crossfade_frames = 3;
         config.crossfade = crossfade;
         let pcm = (0..12)
@@ -104,21 +102,21 @@ fn blends_both_curves_and_wraps_after_the_overlap() {
             LoopCrossfade::Linear => 0.0,
             LoopCrossfade::EqualPower => -0.2 * (PI / 6.0).cos() + 0.4 * (PI / 6.0).sin(),
         };
-        close(sample.frame(8)[0], expected as f32);
+        close(sample.frame(10)[0], expected as f32);
         let mut cursor = Cursor {
-            position: 9.9999,
+            position: 11.9999,
             wrapped: false,
         };
         let left_limit = cursor.linear(&sample);
         cursor.advance(&sample, 0.0002);
         let right_limit = cursor.linear(&sample);
         assert!(cursor.wrapped);
-        assert!((cursor.position - 5.0001).abs() < 1e-10);
+        assert!((cursor.position - 3.0001).abs() < 1e-10);
         assert!((right_limit[0] - left_limit[0]).abs() < 0.001);
         close(left_limit[1], -0.5 * left_limit[0]);
         close(right_limit[1], -0.5 * right_limit[0]);
         cursor.advance(&sample, 18.1999);
-        assert!((cursor.position - 8.2).abs() < 1e-10);
+        assert!((cursor.position - 3.2).abs() < 1e-10);
     }
 }
 
