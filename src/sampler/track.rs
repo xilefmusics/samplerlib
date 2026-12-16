@@ -9,6 +9,7 @@ use crate::sample::{decode_mp3, decode_wave};
 #[cfg(test)]
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::f32::consts::FRAC_PI_2;
 #[cfg(test)]
 use std::fs;
 use std::io;
@@ -347,12 +348,15 @@ pub struct TrackPlayer {
     bank: Option<TrackBank>,
     additions: Option<Box<TrackBankAddition>>,
     track_count: usize,
+    sample_rate: u32,
     position_denominator: u64,
     key: Option<MusicalKey>,
     stretch: stretch::TrackStretch,
+    transition_stretch: stretch::TrackStretch,
     crossfade_frames: usize,
     history: VecDeque<[f32; 2]>,
     cursor: Option<TrackCursor>,
+    section_crossfade: Option<SectionCrossfade>,
     last_track: TrackId,
 }
 
@@ -375,10 +379,16 @@ struct TrackCursor {
     section: Option<SectionCursor>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct TrackPosition {
     frame: i64,
     fraction: u64,
+}
+
+struct SectionCrossfade {
+    position: TrackPosition,
+    elapsed: usize,
+    frames: usize,
 }
 
 impl TrackPosition {
@@ -409,7 +419,9 @@ struct SectionCursor {
 
 impl TrackCursor {
     fn seek_to_section(&mut self, position: TrackPosition) {
-        self.crossfade = Some(0);
+        if self.position != position {
+            self.crossfade = Some(0);
+        }
         self.position = position;
     }
 
@@ -447,12 +459,15 @@ impl TrackPlayer {
             bank,
             additions: None,
             track_count,
+            sample_rate: rate,
             position_denominator: u64::from(rate) * SOURCE_FRAME_SCALE,
             key: None,
             stretch: stretch::TrackStretch::new(rate),
+            transition_stretch: stretch::TrackStretch::new(rate),
             crossfade_frames,
             history: VecDeque::with_capacity(crossfade_frames * 2),
             cursor: None,
+            section_crossfade: None,
             last_track: TrackId(0),
         }
     }
@@ -539,6 +554,7 @@ impl TrackPlayer {
             return;
         }
         self.key = key;
+        let section_crossfade = self.section_crossfade.is_some();
         if let Some(cursor) = &mut self.cursor {
             let semitones = track_semitones(
                 key,
@@ -548,15 +564,19 @@ impl TrackPlayer {
             );
             if cursor.semitones != semitones {
                 cursor.semitones = semitones;
-                if !self.history.is_empty() {
+                if section_crossfade {
+                    cursor.crossfade = None;
+                } else if !self.history.is_empty() {
                     cursor.crossfade = Some(0);
                 }
                 self.stretch.invalidate();
+                self.transition_stretch.invalidate();
             }
         }
     }
 
     pub fn set_bpm(&mut self, bpm: f64) {
+        let section_crossfade = self.section_crossfade.is_some();
         let Some(cursor) = &mut self.cursor else {
             return;
         };
@@ -565,10 +585,13 @@ impl TrackPlayer {
         if cursor.playback_rate != playback_rate {
             cursor.playback_rate = playback_rate;
             cursor.source_step = source_step(track.rate, playback_rate);
-            if !self.history.is_empty() {
+            if section_crossfade {
+                cursor.crossfade = None;
+            } else if !self.history.is_empty() {
                 cursor.crossfade = Some(0);
             }
             self.stretch.invalidate();
+            self.transition_stretch.invalidate();
         }
     }
 
@@ -582,6 +605,7 @@ impl TrackPlayer {
     ) {
         self.stretch.invalidate();
         self.history.clear();
+        self.section_crossfade = None;
         self.cursor = id.map(|id| {
             self.last_track = id;
             let track = track_in_banks(self.bank.as_ref(), &self.additions, id);
@@ -664,6 +688,8 @@ impl TrackPlayer {
     }
 
     pub fn jump_to_section(&mut self, index: usize, frame: i64, looping: bool) -> CountIn {
+        self.section_crossfade = None;
+        self.transition_stretch.invalidate();
         let cursor = self
             .cursor
             .as_mut()
@@ -713,6 +739,8 @@ impl TrackPlayer {
             return (count_in, None);
         }
         cursor.initial_count_in_complete = false;
+        let mut section_counted_downbeat = false;
+        let mut start_crossfade = false;
         let completed = if let Some(current) = &mut cursor.section {
             let has_next_section = cursor.next_section < track.config.sections.len();
             let next_section_count_in = current.next_section_count_in
@@ -728,20 +756,46 @@ impl TrackPlayer {
                 current.bars_remaining -= 1;
                 current.next_section_count_in =
                     !current.looping && current.bars_remaining == 0 && has_next_section;
-                return (final_bar_count_in(cursor, track), None);
-            }
-            if current.looping {
+                section_counted_downbeat = true;
+                start_crossfade = current.bars_remaining == 0 && !current.looping;
+                false
+            } else if current.looping {
                 let index = cursor.next_section - 1;
                 let start = current.start;
                 current.bars_remaining = track.config.sections[index].bars - 1;
                 cursor.seek_to_section(start);
                 self.stretch.invalidate();
                 return (final_bar_count_in(cursor, track), None);
+            } else {
+                true
             }
-            true
         } else {
             false
         };
+
+        if section_counted_downbeat {
+            let count_in = final_bar_count_in(cursor, track);
+            if start_crossfade {
+                if let Some(index) = section_transition_target(cursor, track) {
+                    if let Some(frame) = track.section_start_frame(index, meter) {
+                        let bpm = track.config.bpm * cursor.playback_rate;
+                        let frames = (click_interval(bpm, self.sample_rate)
+                            * meter.eighth_notes_per_bar() as f64)
+                            .round()
+                            .max(2.0) as usize;
+                        start_section_crossfade(
+                            &mut self.section_crossfade,
+                            &mut self.transition_stretch,
+                            cursor,
+                            TrackPosition { frame, fraction: 0 },
+                            frames,
+                            self.position_denominator,
+                        );
+                    }
+                }
+            }
+            return (count_in, None);
+        }
 
         let mut section_jump_event = None;
         if completed {
@@ -753,8 +807,12 @@ impl TrackPlayer {
                     .get(index)
                     .zip(track.section_start_frame(index, meter));
                 if let Some((section, frame)) = destination {
-                    cursor.seek_to_section(TrackPosition { frame, fraction: 0 });
-                    self.stretch.invalidate();
+                    let position = TrackPosition { frame, fraction: 0 };
+                    let already_at_destination = cursor.position == position;
+                    cursor.seek_to_section(position);
+                    if !already_at_destination {
+                        self.stretch.invalidate();
+                    }
                     cursor.lead_in_pending = false;
                     cursor.next_section = index;
                     cursor.next_section_looping = None;
@@ -794,42 +852,85 @@ impl TrackPlayer {
         let track = track_in_banks(self.bank.as_ref(), &self.additions, cursor.id);
         let pcm = track.pcm.as_ref()?;
         let end = pcm.len() / track.channels;
-        let position = &mut cursor.position;
-        if position.frame >= end as i64 {
-            self.history.clear();
-            cursor.crossfade = None;
-            return None;
-        }
-        let incoming = if position.frame < 0 {
-            None
-        } else if cursor.semitones == 0 && cursor.playback_rate == 1.0 {
-            track.sample_at(*position, self.position_denominator)
-        } else {
-            Some(self.stretch.next(
+        let output = if let Some(mut transition) = self.section_crossfade.take() {
+            let outgoing = track_frame(
                 track,
-                *position,
+                cursor.position,
                 self.position_denominator,
                 cursor.semitones,
                 cursor.playback_rate,
-            ))
-        };
-        position.advance(cursor.source_step, self.position_denominator);
-        let output = if let Some(elapsed) = cursor.crossfade {
-            let outgoing = self.history.iter().rev().nth(elapsed * 2).copied();
-            cursor.crossfade = (elapsed + 1 < self.crossfade_frames).then_some(elapsed + 1);
-            let progress = elapsed as f32 / (self.crossfade_frames - 1) as f32;
-            let weight = progress * progress * (3.0 - 2.0 * progress);
-            if incoming.is_some() || outgoing.is_some() {
+                &mut self.stretch,
+                end as i64,
+            );
+            cursor
+                .position
+                .advance(cursor.source_step, self.position_denominator);
+            let incoming = track_frame(
+                track,
+                transition.position,
+                self.position_denominator,
+                cursor.semitones,
+                cursor.playback_rate,
+                &mut self.transition_stretch,
+                end as i64,
+            );
+            transition
+                .position
+                .advance(cursor.source_step, self.position_denominator);
+            let progress = transition.elapsed as f32 / (transition.frames - 1) as f32;
+            let (outgoing_gain, incoming_gain) =
+                ((progress * FRAC_PI_2).cos(), (progress * FRAC_PI_2).sin());
+            if transition.elapsed + 1 == transition.frames {
+                cursor.position = transition.position;
+                std::mem::swap(&mut self.stretch, &mut self.transition_stretch);
+            } else {
+                transition.elapsed += 1;
+                self.section_crossfade = Some(transition);
+            }
+            if outgoing.is_some() || incoming.is_some() {
                 let outgoing = outgoing.unwrap_or_default();
                 let incoming = incoming.unwrap_or_default();
                 Some(std::array::from_fn(|channel| {
-                    outgoing[channel] * (1.0 - weight) + incoming[channel] * weight
+                    outgoing[channel] * outgoing_gain + incoming[channel] * incoming_gain
                 }))
             } else {
                 None
             }
         } else {
-            incoming
+            if cursor.position.frame >= end as i64 {
+                self.history.clear();
+                cursor.crossfade = None;
+                return None;
+            }
+            let incoming = track_frame(
+                track,
+                cursor.position,
+                self.position_denominator,
+                cursor.semitones,
+                cursor.playback_rate,
+                &mut self.stretch,
+                end as i64,
+            );
+            cursor
+                .position
+                .advance(cursor.source_step, self.position_denominator);
+            if let Some(elapsed) = cursor.crossfade {
+                let outgoing = self.history.iter().rev().nth(elapsed * 2).copied();
+                cursor.crossfade = (elapsed + 1 < self.crossfade_frames).then_some(elapsed + 1);
+                let progress = elapsed as f32 / (self.crossfade_frames - 1) as f32;
+                let weight = progress * progress * (3.0 - 2.0 * progress);
+                if incoming.is_some() || outgoing.is_some() {
+                    let outgoing = outgoing.unwrap_or_default();
+                    let incoming = incoming.unwrap_or_default();
+                    Some(std::array::from_fn(|channel| {
+                        outgoing[channel] * (1.0 - weight) + incoming[channel] * weight
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                incoming
+            }
         };
         if let Some(frame) = output {
             if self.history.len() == self.crossfade_frames * 2 {
@@ -863,6 +964,52 @@ fn track_in_banks<'a>(
         addition = current.next.as_deref();
     }
     unreachable!("track ID must be validated before selection")
+}
+
+fn section_transition_target(cursor: &TrackCursor, track: &Track) -> Option<usize> {
+    let current = cursor.next_section.checked_sub(1)?;
+    let target = cursor.jump_next.unwrap_or(cursor.next_section);
+    (target != current && target < track.config.sections.len()).then_some(target)
+}
+
+fn start_section_crossfade(
+    crossfade: &mut Option<SectionCrossfade>,
+    stretch: &mut stretch::TrackStretch,
+    cursor: &mut TrackCursor,
+    target: TrackPosition,
+    frames: usize,
+    denominator: u64,
+) {
+    let frames = frames.min(i64::MAX as usize);
+    let position = target.shifted(-(frames as i64), cursor.source_step, denominator);
+    if position == cursor.position {
+        return;
+    }
+    stretch.invalidate();
+    cursor.crossfade = None;
+    *crossfade = Some(SectionCrossfade {
+        position,
+        elapsed: 0,
+        frames,
+    });
+}
+
+fn track_frame(
+    track: &Track,
+    position: TrackPosition,
+    denominator: u64,
+    semitones: i8,
+    playback_rate: f64,
+    stretch: &mut stretch::TrackStretch,
+    end: i64,
+) -> Option<[f32; 2]> {
+    if position.frame < 0 || position.frame >= end {
+        None
+    } else if semitones == 0 && playback_rate == 1.0 {
+        track.sample_at(position, denominator)
+    } else {
+        Some(stretch.next(track, position, denominator, semitones, playback_rate))
+    }
 }
 
 fn final_bar_count_in(cursor: &TrackCursor, track: &Track) -> Option<CountIn> {

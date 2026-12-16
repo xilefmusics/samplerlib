@@ -1521,6 +1521,68 @@ fn section_jump_disables_loop_and_latest_request_wins() {
 }
 
 #[test]
+fn crossfades_to_a_scheduled_section_over_the_count_in_bar() {
+    let wavs = TestWavs::new();
+    let pcm = [
+        vec![4096; 1_600],
+        vec![8192; 1_600],
+        vec![12288; 1_600],
+        vec![16384; 1_600],
+    ]
+    .concat();
+    let mut config = wavs.track("song", 1_000, 1, &pcm, 0);
+    config.config.sections = ["Intro", "Verse", "Bridge", "Ending"]
+        .map(|name| TrackSection {
+            name: name.into(),
+            bars: 2,
+        })
+        .into();
+    let bank = TrackBank::from_test_files([config]).unwrap();
+    let track = bank.id("song").unwrap();
+    let meter = Meter::FourFourEighths;
+    let mut player = TrackPlayer::new(bank, 1_000, None);
+    let mut manual_count_in = None;
+    player.select(Some(track), 300.0, meter, &mut manual_count_in, false);
+    let cursor = player.cursor.as_mut().unwrap();
+    cursor.lead_in_pending = false;
+    cursor.position = TrackPosition {
+        frame: 0,
+        fraction: 0,
+    };
+    cursor.start_section(2, false);
+
+    for _ in 0..800 {
+        assert_eq!(player.next_frame(), Some([0.125; 2]));
+    }
+
+    player.schedule_jump_to_section(3);
+    let (count_in, event) = player.count_in_at_downbeat(None, meter);
+    assert!(count_in.is_some());
+    assert_eq!(event, None);
+    assert_eq!(
+        player.section_crossfade.as_ref().map(|fade| fade.frames),
+        Some(800)
+    );
+
+    let fade = (0..800)
+        .map(|_| player.next_frame().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(fade[0], [0.125; 2]);
+    assert_eq!(fade[799], [0.375; 2]);
+    let progress = 400.0_f32 / 799.0;
+    let expected_midpoint =
+        0.125 * (progress * FRAC_PI_2).cos() + 0.375 * (progress * FRAC_PI_2).sin();
+    assert!((fade[400][0] - expected_midpoint).abs() < 0.00001);
+    assert!(player.section_crossfade.is_none());
+    assert_eq!(player.cursor.as_ref().unwrap().position.frame, 4_800);
+
+    let (count_in, event) = player.count_in_at_downbeat(None, meter);
+    assert!(count_in.is_none());
+    assert_eq!(event, Some(SamplerEvent::SectionJumped { index: 3 }));
+    assert_eq!(player.next_frame(), Some([0.5; 2]));
+}
+
+#[test]
 fn queues_a_looping_section_jump_with_track_tempo_meter_and_offset() {
     let wavs = TestWavs::new();
     let mut pcm = vec![0; 1400];
