@@ -1,54 +1,48 @@
 # Audio algorithm CLI benchmarks
 
-These timings cover the `bpm`, `beat-offset`, and `musical-key` CLI commands on
-the bundled `resources/example_key_F_sharp_bpm_78.mp3` track. The file is
-355.933 seconds long, 48 kHz stereo, and 8,094,597 bytes (7.72 MiB).
+These are results from running the release CLI in reference-assisted mode on
+the bundled `resources/center.mp3` and `resources/der_mich_sieht.mp3`
+recordings. They report BPM, beat offset, downbeat, key, and chord analysis.
 
-Measurements were taken on macOS arm64 with Rust 1.100.1, using the release
-binary built with `--no-default-features --features bin`. Each command was run
-three times, sequentially, with stdout and stderr redirected to `/dev/null`.
-The table reports median wall time and median peak resident set size (RSS).
-Wall time includes process startup, file reading, MP3 decoding, mono mixing,
-and algorithm processing; it excludes compilation, Cargo startup, and terminal
-output. Peak RSS comes from each child process's `wait4` resource report and is
-shown in MiB (1 MiB = 1,048,576 bytes).
+Measurements were taken on macOS arm64 with Rust 1.100.1 on 2026-12-17. The
+release binary was built with `--no-default-features --features bin`. Each
+algorithm ran once per recording, sequentially, with stdout and stderr
+redirected to files. Wall time includes process startup, file reading, MP3
+decoding, mono mixing, and algorithm processing; it excludes compilation,
+Cargo startup, and terminal output. CPU time and peak resident set size (RSS)
+are child-process resource measurements. RSS is shown in MiB (1 MiB =
+1,048,576 bytes).
 
-| Command | Median wall time | Peak RSS before streaming | Peak RSS after streaming | Result on this track |
-| --- | ---: | ---: | ---: | --- |
-| `bpm` | 3.07 s | 230.7 MiB | 35.0 MiB (36,651,008 bytes) | 156 BPM selected; 78 BPM was the next candidate |
-| `beat-offset --bpm 78` | 0.75 s | 213.5 MiB | 12.5 MiB (13,139,968 bytes) | 483.21 ms offset, confidence 0.413 |
-| `musical-key` | 1.61 s | 217.8 MiB | 14.5 MiB (15,237,120 bytes) | F#, confidence 0.122 |
+The default mode compares detected BPM, beat offset, key, and downbeat with
+known references. Downbeat detection receives the reference BPM and beat
+offset. Chord analysis also receives the reference BPM, beat offset, key, and
+signed bar origin, so its coverage results do not measure a fully automatic
+pipeline. The `Reference / inputs` column shows the relevant reference value
+or chord inputs. Downbeat confidence is shown as `C/P/O/A`: overall, recurring
+bar phase, signed bar origin, and alternative-candidate confidence.
 
-The detector commands now decode and downmix audio packet by packet. Beat
-offset writes mono PCM to a temporary file so final phase refinement can read
-the required sample windows without keeping the whole recording in RAM. The
-temporary file is removed when the command exits; it occupies about 65.2 MiB
-on disk for this track. Results on the benchmark track match the pre-streaming
-CLI.
+| Recording | Algorithm | Result | Reference / inputs | Confidence | Wall | CPU | Peak RSS |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| `center.mp3` | BPM | 264.0 BPM | 66 BPM | 0.266 | 4.75 s | 4.53 s | 46.3 MiB |
+| `center.mp3` | Beat offset | 577 ms | 27,695 samples | 0.465 | 0.90 s | 0.89 s | 17.5 MiB |
+| `center.mp3` | Downbeat | +3 beats; alternate +7; opposite −1 | +3 beats | C 0.118 / P 0.342 / O 0.071 / A 0.059 | 0.50 s | 0.49 s | 7.5 MiB |
+| `center.mp3` | Key | A | A | 0.207 | 2.08 s | 2.07 s | 23.0 MiB |
+| `center.mp3` | Chords | 512 beats, 8 chord labels | 66 BPM, key A | 0.073 | 4.70 s | 4.69 s | 10.3 MiB |
+| `der_mich_sieht.mp3` | BPM | 156.0 BPM | 78 BPM | 0.236 | 2.92 s | 2.91 s | 38.3 MiB |
+| `der_mich_sieht.mp3` | Beat offset | 483 ms | 23,194 samples | 0.413 | 0.71 s | 0.68 s | 14.3 MiB |
+| `der_mich_sieht.mp3` | Downbeat | −1 beat; alternate −5; opposite +3 | −1 beat | C 0.050 / P 0.262 / O 0.007 / A 0.047 | 0.38 s | 0.37 s | 7.4 MiB |
+| `der_mich_sieht.mp3` | Key | F# | F# | 0.242 | 1.56 s | 1.56 s | 18.8 MiB |
+| `der_mich_sieht.mp3` | Chords | 463 beats, 8 chord labels | 78 BPM, key F# | 0.045 | 3.63 s | 3.61 s | 10.2 MiB |
 
-BPM still uses more than 20 MiB because its analyzer retains per-frame feature
-history for analysis over the full recording. The input PCM buffers are no
-longer the source of the high peak. The beat-offset analyzer also retains
-duration-scaled analysis features, while key detection retains spectral
-features; both stay below 20 MiB on this track.
+Chord analysis reported these coverage summaries:
 
-Build once, then time the binary directly to avoid including Cargo's startup or
-any build work in the measurement:
+| Recording | Confident chords | Uncertain labels | Uncertain without label | Non-harmonic | Silence | Non-silent coverage | Unlabeled gaps | Fully unlabeled bars | Recognized changes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| `center.mp3` | 316 | 129 | 4 | 61 | 2 | 87.3% (445/510) | 65 beats in 17; largest 21 | 11 | 96 |
+| `der_mich_sieht.mp3` | 164 | 224 | 14 | 52 | 9 | 85.5% (388/454) | 66 beats in 25; largest 13 | 12 | 76 |
 
-```sh
-cargo build --release --no-default-features --features bin
-/usr/bin/time -p target/release/samplerlib bpm resources/example_key_F_sharp_bpm_78.mp3
-/usr/bin/time -p target/release/samplerlib beat-offset --bpm 78 resources/example_key_F_sharp_bpm_78.mp3
-/usr/bin/time -p target/release/samplerlib musical-key resources/example_key_F_sharp_bpm_78.mp3
-```
-
-On macOS, `/usr/bin/time -l` reports maximum resident set size. The measurements
-above used `wait4` resource usage because this environment restricts the sysctl
-query used by `time -l`.
-
-For comparison, timing `cargo run --release` includes the Cargo process as well
-as the command. In one run it took 11.473 seconds of wall time while reporting
-0.70 seconds user CPU and 0.26 seconds system CPU. Direct runs of the release
-binary took 0.65–0.66 seconds for beat offset, so most of that wall time was
-outside the algorithm's CPU work. This timing alone does not identify which
-Cargo or system wait accounted for the difference.
+The track files are 48 kHz stereo. `center.mp3` is 465.433 seconds and
+11,107,437 bytes; `der_mich_sieht.mp3` is 355.933 seconds and 8,094,597 bytes.
+The BPM detector selected 264 BPM and 156 BPM, respectively; 66 BPM and 78 BPM
+were also high-scoring candidates, matching the supplied reference tempos at
+half the selected rates.

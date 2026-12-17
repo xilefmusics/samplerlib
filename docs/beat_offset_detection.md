@@ -51,9 +51,9 @@ A borrowed `&[f32]` implements `PcmSampleSource`. For a slice bound as
 `let mut audio: &[f32] = &samples;`, call
 `estimate(audio.chunks(4_096), &mut audio, 48_000, 120.0)`.
 For a non-seekable decoder, write each chunk to a temporary PCM file for
-refinement as shown in [the MP3 profile](../examples/mp3_detection_profile.rs).
-To skip rereading the PCM, call `analyzer.finalize_without_pcm_refinement()`
-instead. This uses only the stored features and can reduce timing precision.
+refinement. To skip rereading the PCM, call
+`analyzer.finalize_without_pcm_refinement()` instead. This uses only the stored
+features and can reduce timing precision.
 
 FFT windows are centered on their sample positions, so ingestion waits for enough future samples before processing each frame. At end of input, finalization zero-pads only beyond the actual end of the signal. Global band normalization, onset extraction, and candidate scoring also happen at finalization because they depend on statistics over the complete recording.
 

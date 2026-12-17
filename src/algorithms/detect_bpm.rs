@@ -5,6 +5,7 @@ use std::sync::Arc;
 const TARGET_RATE: u32 = 24_000;
 const RHYTHM_RATE: f64 = 100.0;
 const BAND_COUNT: usize = 5;
+const FEATURE_RESERVE_BLOCK: usize = 256;
 const BAND_EDGES: [(f64, f64); BAND_COUNT] = [
     (30.0, 150.0),
     (150.0, 500.0),
@@ -13,7 +14,7 @@ const BAND_EDGES: [(f64, f64); BAND_COUNT] = [
     (6_000.0, 12_000.0),
 ];
 const FAMILY_FACTORS: [f64; 7] = [1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0, 1.5, 2.0, 3.0];
-type RawFeatureFrames = Vec<Vec<Vec<f32>>>;
+type RawFeatureFrames = Vec<Vec<Vec<u16>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetectBpmConfig {
@@ -59,6 +60,8 @@ pub struct DetectBpmResult {
     pub tempo_stability: f64,
     #[doc = "True only when available section and grid evidence supports a stable single tempo; unavailable evidence is not treated as stability."]
     pub is_constant_tempo: bool,
+    pub tempo_behavior: TempoBehavior,
+    pub beat_grid: Option<BeatGridEstimate>,
     #[doc = "Empirical BPM error scale estimated from robust timing residuals and temporal span; not a calibrated confidence interval."]
     pub bpm_uncertainty: Option<f64>,
     #[doc = "Median absolute observed onset-to-grid residual in milliseconds; absent for a variable or unsupported global grid."]
@@ -67,6 +70,23 @@ pub struct DetectBpmResult {
     pub candidates: Vec<TempoCandidate>,
     #[doc = "Locally supported tempo spans in original input sample coordinates; empty when tracking is disabled or unsupported."]
     pub tempo_segments: Vec<TempoSegment>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TempoBehavior {
+    Constant,
+    Variable,
+    Undetermined,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeatGridEstimate {
+    pub bpm: f64,
+    pub phase_samples: f64,
+    pub period_samples: f64,
+    pub residual_ms: f64,
+    pub coverage: f64,
+    pub confidence: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +205,7 @@ struct ScoreParts {
 #[derive(Clone, Copy)]
 struct GridFit {
     bpm: f64,
+    phase_seconds: f64,
     residual_ms: f64,
     coverage: f64,
     support: usize,
@@ -207,6 +228,7 @@ struct LocalTempo {
     raw_bpm: f64,
     confidence: f64,
     autocorrelation: Vec<f64>,
+    hypotheses: Vec<(f64, f64)>,
 }
 
 struct SpectralOnsetResolution {
@@ -225,7 +247,7 @@ struct SpectralOnsetResolution {
 
 struct SpectralOnsetStream {
     resolutions: Vec<SpectralOnsetResolution>,
-    raw_features: Vec<Vec<Vec<f32>>>,
+    raw_features: Vec<Vec<Vec<u16>>>,
     activity: Vec<f32>,
     pcm_ring: Vec<f32>,
     hop: usize,
@@ -255,6 +277,8 @@ pub struct BpmStreamAnalyzer {
     dc_estimate: f64,
     dc_initialized: bool,
     dc_alpha: f64,
+    gain_power: f64,
+    failed: bool,
     resampler: Option<StreamingResampler>,
     spectral: SpectralOnsetStream,
 }
@@ -271,10 +295,33 @@ fn filled_vec<T: Clone>(length: usize, value: T) -> Result<Vec<T>, DetectBpmErro
 fn push_feature_value(values: &mut Vec<f32>, value: f32) -> Result<(), DetectBpmError> {
     if values.len() == values.capacity() {
         values
-            .try_reserve(1)
+            .try_reserve_exact(FEATURE_RESERVE_BLOCK)
             .map_err(|_| DetectBpmError::AllocationFailed)?;
     }
     values.push(value);
+    Ok(())
+}
+
+fn encode_feature(value: f32) -> u16 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    (f64::from(value).ln_1p() * 4_096.0)
+        .round()
+        .clamp(0.0, f64::from(u16::MAX)) as u16
+}
+
+fn decode_feature(value: u16) -> f32 {
+    (f64::from(value) / 4_096.0).exp_m1() as f32
+}
+
+fn push_raw_feature(values: &mut Vec<u16>, value: f32) -> Result<(), DetectBpmError> {
+    if values.len() == values.capacity() {
+        values
+            .try_reserve_exact(FEATURE_RESERVE_BLOCK)
+            .map_err(|_| DetectBpmError::AllocationFailed)?;
+    }
+    values.push(encode_feature(value));
     Ok(())
 }
 
@@ -466,7 +513,7 @@ impl SpectralOnsetStream {
         }
         for (resolution_index, output) in outputs.iter().enumerate() {
             for (feature, value) in output.iter().take(BAND_COUNT + 2).enumerate() {
-                push_feature_value(&mut self.raw_features[resolution_index][feature], *value)?;
+                push_raw_feature(&mut self.raw_features[resolution_index][feature], *value)?;
             }
         }
         let mut activity = 0.0_f32;
@@ -659,45 +706,70 @@ impl BpmStreamAnalyzer {
             dc_estimate: 0.0,
             dc_initialized: false,
             dc_alpha: (-TAU * 5.0 / f64::from(sample_rate)).exp(),
+            gain_power: 0.0,
+            failed: false,
             resampler,
             spectral,
         })
     }
 
     pub fn process_chunk(&mut self, samples: &[f32]) -> Result<(), DetectBpmError> {
+        if self.failed {
+            return Err(DetectBpmError::InvalidAnalysisState);
+        }
         let chunk_length =
             u64::try_from(samples.len()).map_err(|_| DetectBpmError::SampleCountOverflow)?;
         let final_count = self
             .received_samples
             .checked_add(chunk_length)
             .ok_or(DetectBpmError::SampleCountOverflow)?;
-        for sample in samples.iter().copied() {
-            let sample = if sample.is_finite() {
-                f64::from(sample.clamp(-8.0, 8.0))
-            } else {
-                0.0
-            };
-            if !self.dc_initialized {
-                self.dc_estimate = sample;
-                self.dc_initialized = true;
-            }
-            let centered = sample - self.dc_estimate;
-            self.dc_estimate += (1.0 - self.dc_alpha) * centered;
-            let centered = centered as f32;
-            if let Some(resampler) = &mut self.resampler {
-                resampler.push_sample(centered)?;
-                while let Some(output) = resampler.next_ready()? {
-                    self.spectral.push_sample(output)?;
+        let result = (|| {
+            for sample in samples.iter().copied() {
+                let sample = if sample.is_finite() {
+                    f64::from(sample.clamp(-8.0, 8.0))
+                } else {
+                    0.0
+                };
+                if !self.dc_initialized {
+                    self.dc_estimate = sample;
+                    self.dc_initialized = true;
                 }
-            } else {
-                self.spectral.push_sample(centered)?;
+                let centered = sample - self.dc_estimate;
+                self.dc_estimate += (1.0 - self.dc_alpha) * centered;
+                let power = centered * centered;
+                let time_constant = if power > self.gain_power { 0.015 } else { 0.5 };
+                let gain_alpha = (-1.0 / (time_constant * f64::from(self.sample_rate))).exp();
+                self.gain_power = gain_alpha * self.gain_power + (1.0 - gain_alpha) * power;
+                let level = self.gain_power.sqrt();
+                let gain = if level > 1.0e-8 {
+                    (0.1 / level).clamp(0.01, 1_000.0)
+                } else {
+                    1.0
+                };
+                let centered = (centered * gain) as f32;
+                if let Some(resampler) = &mut self.resampler {
+                    resampler.push_sample(centered)?;
+                    while let Some(output) = resampler.next_ready()? {
+                        self.spectral.push_sample(output)?;
+                    }
+                } else {
+                    self.spectral.push_sample(centered)?;
+                }
             }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.failed = true;
+            return result;
         }
         self.received_samples = final_count;
-        Ok(())
+        result
     }
 
     pub fn finalize(self) -> Result<DetectBpmResult, DetectBpmError> {
+        if self.failed {
+            return Err(DetectBpmError::InvalidAnalysisState);
+        }
         let sample_rate = self.sample_rate;
         let config = self.config;
         let (features, input_sample_count) = self.finish_features()?;
@@ -734,7 +806,6 @@ impl BpmStreamAnalyzer {
             self.analysis_rate,
             hop,
             analysis_sample_count,
-            true,
         )?;
         Ok((features, input_sample_count))
     }
@@ -745,20 +816,9 @@ pub fn detect_bpm(
     sample_rate: u32,
     config: &DetectBpmConfig,
 ) -> Result<DetectBpmResult, DetectBpmError> {
-    if !(8_000..=192_000).contains(&sample_rate) {
-        return Err(DetectBpmError::InvalidSampleRate);
-    }
-    if !valid_config(config) {
-        return Err(DetectBpmError::InvalidAnalysisConfig);
-    }
-    if samples.len() < sample_rate as usize * 2 {
-        return Err(DetectBpmError::InsufficientAudio);
-    }
-    let analysis_rate = sample_rate.min(TARGET_RATE);
-    let clean = preprocess_audio(samples, sample_rate)?;
-    let features = extract_features(&clean, analysis_rate, config.fft_hop_ms)?;
-    drop(clean);
-    analyze_features(features, sample_rate, samples.len(), config)
+    let mut analyzer = BpmStreamAnalyzer::new(sample_rate, config)?;
+    analyzer.process_chunk(samples)?;
+    analyzer.finalize()
 }
 
 fn analyze_features(
@@ -810,7 +870,17 @@ fn analyze_features(
         selected.2,
         features.duration,
     );
-    let variable = local_tempos.len() >= 2 && stability < 0.62;
+    let behavior_segments =
+        make_segments(&local_tempos, &features.events, sample_rate, sample_count);
+    let local_drift = local_tempo_drift(&local_tempos, selected.0)
+        .max(tempo_segment_drift(&behavior_segments, selected.0));
+    let tempo_behavior = if local_tempos.len() >= 2 && stability >= 0.62 && local_drift <= 0.0035 {
+        TempoBehavior::Constant
+    } else if local_tempos.len() >= 2 && (stability < 0.62 || local_drift > 0.0035) {
+        TempoBehavior::Variable
+    } else {
+        TempoBehavior::Undetermined
+    };
     let evidence = (selected.1.total * 1.8 * (0.65 + 0.35 * selected.1.family)).clamp(0.0, 1.0);
     let section_support = if local_tempos.is_empty() {
         0.45
@@ -855,7 +925,9 @@ fn analyze_features(
     let separation =
         ((selected.1.total - unrelated_score) / selected.1.total.max(1.0e-9)).clamp(0.0, 1.0);
     let confidence = finite_unit(confidence * (0.70 + 0.30 * separation));
-    let grid_fit = selected.2.filter(|_| !variable);
+    let grid_fit = selected
+        .2
+        .filter(|_| tempo_behavior == TempoBehavior::Constant);
     let uncertainty = grid_fit.and_then(|fit| {
         (fit.span >= 8.0 && fit.support >= 5).then(|| {
             let timing = (fit.residual_ms * 1.4826 / 1_000.0).max(config.fft_hop_ms / 2_000.0);
@@ -865,8 +937,29 @@ fn analyze_features(
         })
     });
     let candidates_out = make_public_candidates(&scored, selected.0, config.max_candidates);
+    let beat_grid = grid_fit.and_then(|fit| {
+        let period_seconds = 60.0 / fit.bpm;
+        let grid_confidence = finite_unit(
+            grid_fit_quality(fit)
+                * (0.45 + 0.55 * metrical_confidence)
+                * (0.60 + 0.40 * fit.coverage),
+        );
+        if fit.support < 8 || fit.span < 8.0 || fit.coverage < 0.2 || grid_confidence < 0.28 {
+            return None;
+        }
+        let period_samples = period_seconds * f64::from(sample_rate);
+        let phase_samples = (fit.phase_seconds * f64::from(sample_rate)).rem_euclid(period_samples);
+        (period_samples.is_finite() && phase_samples.is_finite()).then_some(BeatGridEstimate {
+            bpm: fit.bpm,
+            phase_samples,
+            period_samples,
+            residual_ms: fit.residual_ms,
+            coverage: fit.coverage.clamp(0.0, 1.0),
+            confidence: grid_confidence,
+        })
+    });
     let segments = if config.detect_tempo_changes {
-        make_segments(&local_tempos, &features.events, sample_rate, sample_count)
+        behavior_segments
     } else {
         Vec::new()
     };
@@ -875,7 +968,9 @@ fn analyze_features(
         confidence: finite_unit(confidence),
         metrical_confidence: finite_unit(metrical_confidence),
         tempo_stability: finite_unit(stability),
-        is_constant_tempo: !variable && stability >= 0.58 && local_tempos.len() >= 2,
+        is_constant_tempo: tempo_behavior == TempoBehavior::Constant,
+        tempo_behavior,
+        beat_grid,
         bpm_uncertainty: uncertainty.filter(|value| value.is_finite()),
         grid_residual_ms: grid_fit
             .map(|fit| fit.residual_ms)
@@ -899,68 +994,7 @@ fn valid_config(config: &DetectBpmConfig) -> bool {
         })
 }
 
-fn preprocess_audio(samples: &[f32], sample_rate: u32) -> Result<Vec<f32>, DetectBpmError> {
-    let mut finite_count = 0usize;
-    let mut minimum = f32::INFINITY;
-    let mut maximum = f32::NEG_INFINITY;
-    for sample in samples.iter().copied().filter(|sample| sample.is_finite()) {
-        finite_count += 1;
-        minimum = minimum.min(sample.clamp(-8.0, 8.0));
-        maximum = maximum.max(sample.clamp(-8.0, 8.0));
-    }
-    if finite_count < 2 {
-        return Err(DetectBpmError::TempoNotFound);
-    }
-    let dc = if minimum == maximum {
-        f64::from(minimum)
-    } else {
-        let bins = 16_384usize;
-        let range = f64::from(maximum - minimum);
-        let mut histogram = vec![0usize; bins];
-        for sample in samples.iter().copied().filter(|sample| sample.is_finite()) {
-            let normalized = (f64::from(sample.clamp(-8.0, 8.0) - minimum) / range).clamp(0.0, 1.0);
-            let bin = (normalized * (bins - 1) as f64).floor() as usize;
-            histogram[bin] += 1;
-        }
-        let target = (finite_count - 1) / 2;
-        let mut accumulated = 0usize;
-        let median_bin = histogram
-            .iter()
-            .position(|count| {
-                accumulated += *count;
-                accumulated > target
-            })
-            .unwrap_or(0);
-        f64::from(minimum) + (median_bin as f64 + 0.5) * range / bins as f64
-    };
-    let peak = samples
-        .iter()
-        .copied()
-        .filter(|sample| sample.is_finite())
-        .map(|sample| (f64::from(sample.clamp(-8.0, 8.0)) - dc).abs())
-        .fold(0.0_f64, f64::max);
-    if peak < 1.0e-12 || !peak.is_finite() {
-        return Err(DetectBpmError::TempoNotFound);
-    }
-    let scale = peak.recip();
-    if sample_rate <= TARGET_RATE {
-        let mut normalized = Vec::new();
-        normalized
-            .try_reserve_exact(samples.len())
-            .map_err(|_| DetectBpmError::InsufficientAudio)?;
-        normalized.extend(samples.iter().map(|sample| {
-            if sample.is_finite() {
-                ((f64::from(sample.clamp(-8.0, 8.0)) - dc) * scale) as f32
-            } else {
-                0.0
-            }
-        }));
-        return Ok(normalized);
-    }
-    resample_bandlimited(samples, dc, scale, sample_rate, TARGET_RATE)
-        .ok_or(DetectBpmError::InsufficientAudio)
-}
-
+#[cfg(test)]
 fn resample_bandlimited(
     input: &[f32],
     dc: f64,
@@ -1029,50 +1063,12 @@ fn resample_bandlimited(
     Some(output)
 }
 
-fn extract_features(
-    audio: &[f32],
-    sample_rate: u32,
-    hop_ms: f64,
-) -> Result<Features, DetectBpmError> {
-    let hop = ((f64::from(sample_rate) * hop_ms / 1_000.0).round() as usize).max(1);
-    let frame_count = audio.len().div_ceil(hop);
-    if frame_count < 100 {
-        return Err(DetectBpmError::InsufficientAudio);
-    }
-    let sizes = [512usize, 1_024, 2_048].map(|size| {
-        ((size as f64 * f64::from(sample_rate) / f64::from(TARGET_RATE)).round() as usize)
-            .clamp(128, 2_048)
-            .next_power_of_two()
-    });
-    let mut raw = Vec::new();
-    raw.try_reserve_exact(sizes.len())
-        .map_err(|_| DetectBpmError::AllocationFailed)?;
-    let mut activity = vec![0.0_f32; frame_count];
-    let mut stft_planner = RealFftPlanner::<f32>::new();
-    for size in sizes {
-        let current = stft_onsets(
-            audio,
-            sample_rate,
-            hop,
-            frame_count,
-            size,
-            &mut stft_planner,
-        )?;
-        for (total, energy) in activity.iter_mut().zip(&current[7]) {
-            *total += *energy / 3.0;
-        }
-        raw.push(current.into_iter().take(BAND_COUNT + 2).collect());
-    }
-    features_from_raw(raw, activity, sample_rate, hop, audio.len(), false)
-}
-
 fn features_from_raw(
-    raw: Vec<Vec<Vec<f32>>>,
+    raw: RawFeatureFrames,
     activity: Vec<f32>,
     sample_rate: u32,
     hop: usize,
     audio_len: usize,
-    streaming_preprocessing: bool,
 ) -> Result<Features, DetectBpmError> {
     let frame_count = raw
         .first()
@@ -1098,12 +1094,13 @@ fn features_from_raw(
             return Err(DetectBpmError::InvalidAnalysisState);
         }
         for feature in 0..accum.len() {
-            let mut values = std::mem::take(&mut resolution[feature]);
-            let reliability = if streaming_preprocessing {
-                normalize_envelope_with_floor(&mut values, 0.0)
-            } else {
-                normalize_envelope(&mut values)
-            };
+            let compressed = std::mem::take(&mut resolution[feature]);
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(frame_count)
+                .map_err(|_| DetectBpmError::AllocationFailed)?;
+            values.extend(compressed.into_iter().map(decode_feature));
+            let reliability = normalize_envelope_with_floor(&mut values, 0.0);
             if reliability > 0.0 {
                 for (destination, source) in accum[feature].iter_mut().zip(values) {
                     *destination += (source * reliability as f32) / 3.0;
@@ -1114,11 +1111,7 @@ fn features_from_raw(
     let envelopes: Vec<Vec<f32>> = accum
         .into_iter()
         .map(|mut envelope| {
-            if streaming_preprocessing {
-                normalize_envelope_with_floor(&mut envelope, 0.0);
-            } else {
-                normalize_envelope(&mut envelope);
-            }
+            normalize_envelope_with_floor(&mut envelope, 0.0);
             envelope
         })
         .collect();
@@ -1152,36 +1145,22 @@ fn features_from_raw(
         .iter()
         .map(|values| fourier_curve(values, RHYTHM_RATE, &mut fourier_planner))
         .collect();
-    let activity_mask: Vec<bool> = if streaming_preprocessing {
-        let activity_peak = activity.iter().copied().fold(0.0_f32, f32::max);
-        let activity_threshold = if activity_peak > 0.0 {
-            let mut relative_activity: Vec<f32> = activity
-                .iter()
-                .copied()
-                .filter(|value| *value > 0.0)
-                .map(|value| value / activity_peak)
-                .collect();
-            quantile_f32(&mut relative_activity, 0.25).unwrap_or(0.0) * 0.02
-        } else {
-            f32::INFINITY
-        };
-        activity
-            .iter()
-            .map(|energy| activity_peak > 0.0 && *energy / activity_peak >= activity_threshold)
-            .collect()
-    } else {
-        let mut positive_activity: Vec<f32> = activity
+    let activity_peak = activity.iter().copied().fold(0.0_f32, f32::max);
+    let activity_threshold = if activity_peak > 0.0 {
+        let mut relative_activity: Vec<f32> = activity
             .iter()
             .copied()
-            .filter(|value| *value > 1.0e-10)
+            .filter(|value| *value > 0.0)
+            .map(|value| value / activity_peak)
             .collect();
-        let activity_threshold =
-            (quantile_f32(&mut positive_activity, 0.25).unwrap_or(1.0e-8) * 0.02).max(1.0e-12);
-        activity
-            .iter()
-            .map(|energy| *energy >= activity_threshold)
-            .collect()
+        quantile_f32(&mut relative_activity, 0.25).unwrap_or(0.0) * 0.02
+    } else {
+        f32::INFINITY
     };
+    let activity_mask: Vec<bool> = activity
+        .iter()
+        .map(|energy| activity_peak > 0.0 && *energy / activity_peak >= activity_threshold)
+        .collect();
     let events = extract_events(&combined, &envelopes, &activity_mask, hop, sample_rate);
     let intervals = neighboring_intervals(&events);
     let duration = audio_len as f64 / f64::from(sample_rate);
@@ -1201,6 +1180,7 @@ fn features_from_raw(
     })
 }
 
+#[cfg(test)]
 fn stft_onsets(
     audio: &[f32],
     sample_rate: u32,
@@ -1286,10 +1266,6 @@ fn stft_onsets(
         }
     }
     Ok(features)
-}
-
-fn normalize_envelope(values: &mut [f32]) -> f64 {
-    normalize_envelope_with_floor(values, 1.0e-9)
 }
 
 fn normalize_envelope_with_floor(values: &mut [f32], minimum: f32) -> f64 {
@@ -2382,6 +2358,7 @@ fn robust_grid_fit(bpm: f64, events: &[OnsetEvent], config: &DetectBpmConfig) ->
         let timing_score = (1.0 - mean_residual / tolerance.max(1.0e-9)).clamp(0.0, 1.0);
         let fit = GridFit {
             bpm: 60.0 / fit_period,
+            phase_seconds: fit_phase.rem_euclid(fit_period),
             residual_ms: residual,
             coverage,
             support: assignments.len(),
@@ -2582,12 +2559,56 @@ fn local_tempo_windows(
         for (bpm, strength) in fourier_peaks(&spectrum, config.min_bpm, config.max_bpm, 8) {
             hypotheses.push((bpm, strength * 0.75));
         }
-        hypotheses.sort_by(|left, right| right.1.total_cmp(&left.1));
-        let (bpm, strength) = hypotheses[0];
+        let local_events = &events[first_event..last_event];
+        let mut scored_hypotheses: Vec<(f64, f64)> = Vec::new();
+        for (bpm, strength) in hypotheses {
+            if !bpm.is_finite()
+                || !(config.min_bpm..=config.max_bpm).contains(&bpm)
+                || scored_hypotheses
+                    .iter()
+                    .any(|(candidate, _)| (bpm / candidate).ln().abs() < 0.002)
+            {
+                continue;
+            }
+            let correlation_score = autocorrelation_curve_value(&correlation, bpm);
+            let phase_score = phase_objective(bpm, local_events);
+            let source_score = (strength / 1.75).clamp(0.0, 1.0);
+            let score = (0.38 * correlation_score + 0.52 * phase_score + 0.10 * source_score)
+                .clamp(0.0, 1.0);
+            scored_hypotheses.push((bpm, score));
+        }
+        scored_hypotheses.sort_by(|left, right| right.1.total_cmp(&left.1));
+        scored_hypotheses.truncate(12);
+        let refinements: Vec<(f64, f64)> = scored_hypotheses
+            .iter()
+            .take(4)
+            .filter_map(|(candidate, score)| {
+                robust_grid_fit(*candidate, local_events, config)
+                    .filter(|fit| fit.support >= 5 && fit.span >= 4.0 && fit.residual_ms <= 80.0)
+                    .map(|fit| {
+                        (
+                            fit.bpm,
+                            (0.55 * score + 0.45 * grid_fit_quality(fit)).clamp(0.0, 1.0),
+                        )
+                    })
+            })
+            .collect();
+        for refined in refinements {
+            if !scored_hypotheses
+                .iter()
+                .any(|(candidate, _)| (refined.0 / candidate).ln().abs() < 0.002)
+            {
+                scored_hypotheses.push(refined);
+            }
+        }
+        scored_hypotheses.sort_by(|left, right| right.1.total_cmp(&left.1));
+        scored_hypotheses.truncate(12);
+        let Some((bpm, strength)) = scored_hypotheses.first().copied() else {
+            continue;
+        };
         if strength < 0.06 {
             continue;
         }
-        let local_events = &events[first_event..last_event];
         let local_fit = if config.refine_tempo {
             robust_grid_fit(bpm, local_events, config).filter(|fit| {
                 fit.support >= 5
@@ -2613,6 +2634,7 @@ fn local_tempo_windows(
             raw_bpm,
             confidence: (strength * (0.65 + 0.35 * fit_quality)).clamp(0.0, 1.0),
             autocorrelation: correlation,
+            hypotheses: scored_hypotheses,
         });
     }
     viterbi_local_track(output, events, config, global_bpm)
@@ -2632,23 +2654,43 @@ fn viterbi_local_track(
         let first_event = events.partition_point(|event| event.time < window.start);
         let last_event = events.partition_point(|event| event.time < window.end);
         let section_events = &events[first_event..last_event];
-        let mut tempos = vec![window.bpm, global_bpm];
-        for factor in [0.5, 2.0, 2.0 / 3.0, 1.5] {
-            let related = window.bpm * factor;
-            if (config.min_bpm..=config.max_bpm).contains(&related) {
-                tempos.push(related);
+        let mut candidates = window.hypotheses.clone();
+        candidates.push((global_bpm, 0.0));
+        for reference in [window.bpm, global_bpm] {
+            for factor in [0.5, 2.0, 2.0 / 3.0, 1.5, 1.0 / 3.0, 3.0] {
+                let related = reference * factor;
+                if (config.min_bpm..=config.max_bpm).contains(&related) {
+                    candidates.push((related, 0.0));
+                }
             }
         }
-        tempos.sort_by(f64::total_cmp);
-        tempos.dedup_by(|left, right| (*left / *right).ln().abs() < 0.002);
-        let candidates = tempos
-            .into_iter()
-            .map(|tempo| {
-                let correlation = autocorrelation_curve_value(&window.autocorrelation, tempo);
-                let phase = phase_objective(tempo, section_events);
-                (tempo, 0.40 * correlation + 0.60 * phase)
-            })
-            .collect();
+        for (tempo, score) in &mut candidates {
+            if *tempo > 0.0 && *score == 0.0 {
+                let correlation = autocorrelation_curve_value(&window.autocorrelation, *tempo);
+                let phase = phase_objective(*tempo, section_events);
+                *score = 0.40 * correlation + 0.60 * phase;
+            }
+        }
+        candidates.push((0.0, 0.03));
+        candidates.sort_by(|left, right| right.1.total_cmp(&left.1));
+        let mut distinct = Vec::with_capacity(16);
+        for candidate in candidates {
+            if candidate.0 > 0.0
+                && distinct
+                    .iter()
+                    .any(|(tempo, _): &(f64, f64)| (candidate.0 / *tempo).ln().abs() < 0.002)
+            {
+                continue;
+            }
+            distinct.push(candidate);
+            if distinct.len() >= 16 {
+                break;
+            }
+        }
+        if distinct.iter().all(|(tempo, _)| *tempo > 0.0) {
+            distinct.push((0.0, 0.03));
+        }
+        let candidates = distinct;
         states.push(candidates);
     }
     let mut costs: Vec<Vec<f64>> = states
@@ -2670,12 +2712,19 @@ fn viterbi_local_track(
             let tempo = states[frame][current].0;
             for previous in 0..states[frame - 1].len() {
                 let previous_tempo = states[frame - 1][previous].0;
-                let relative_change = (tempo / previous_tempo).log2().abs();
-                let metrical_change = [0.5, 2.0, 2.0 / 3.0, 1.5]
-                    .iter()
-                    .any(|factor| ((tempo / previous_tempo) / factor).ln().abs() < 0.025);
-                let transition =
-                    relative_change * transition_weight + if metrical_change { 0.08 } else { 0.0 };
+                let transition = if tempo <= 0.0 || previous_tempo <= 0.0 {
+                    if tempo <= 0.0 && previous_tempo <= 0.0 {
+                        0.0
+                    } else {
+                        0.08 + 0.20 * evidence
+                    }
+                } else {
+                    let relative_change = (tempo / previous_tempo).log2().abs();
+                    let metrical_change = [0.5, 2.0, 2.0 / 3.0, 1.5]
+                        .iter()
+                        .any(|factor| ((tempo / previous_tempo) / factor).ln().abs() < 0.025);
+                    relative_change * transition_weight + if metrical_change { 0.08 } else { 0.0 }
+                };
                 let score = costs[frame - 1][previous] + states[frame][current].1 - transition;
                 if score > costs[frame][current] {
                     costs[frame][current] = score;
@@ -2700,11 +2749,31 @@ fn viterbi_local_track(
     windows
         .into_iter()
         .enumerate()
-        .map(|(frame, mut window)| {
+        .filter_map(|(frame, mut window)| {
             let (tempo, score) = states[frame][path[frame]];
+            if tempo <= 0.0 {
+                return None;
+            }
+            let first_event = events.partition_point(|event| event.time < window.start);
+            let last_event = events.partition_point(|event| event.time < window.end);
+            let section_events = &events[first_event..last_event];
+            let refined = if config.refine_tempo {
+                robust_grid_fit(tempo, section_events, config).filter(|fit| {
+                    fit.support >= 5
+                        && fit.span >= 4.0
+                        && fit.coverage >= 0.12
+                        && fit.residual_ms <= 80.0
+                })
+            } else {
+                None
+            };
+            let tempo = refined.map_or(tempo, |fit| fit.bpm);
             window.bpm = tempo;
-            window.confidence = score.clamp(0.0, 1.0);
-            window
+            window.raw_bpm = tempo;
+            window.confidence = refined
+                .map_or(score, |fit| score * (0.65 + 0.35 * grid_fit_quality(fit)))
+                .clamp(0.0, 1.0);
+            Some(window)
         })
         .collect()
 }
@@ -2778,6 +2847,50 @@ fn estimate_stability(
     }
     let coverage = (covered / duration.max(1.0)).clamp(0.0, 1.0);
     (0.42 * agreement + 0.22 * trend + 0.24 * residual + 0.12 * coverage).clamp(0.0, 1.0)
+}
+
+fn local_tempo_drift(local: &[LocalTempo], reference_bpm: f64) -> f64 {
+    let mut independent = Vec::new();
+    let mut next_time = f64::NEG_INFINITY;
+    for item in local {
+        let center = (item.start + item.end) * 0.5;
+        if center >= next_time {
+            independent.push(item);
+            next_time = item.end;
+        }
+    }
+    if independent.len() < 4 {
+        return 0.0;
+    }
+    let split = independent.len() / 2;
+    let average = |items: &[&LocalTempo]| {
+        weighted_mean(items.iter().map(|item| {
+            (
+                aligned_metrical_tempo(item.raw_bpm, reference_bpm),
+                item.confidence.max(0.05),
+            )
+        }))
+    };
+    let first = average(&independent[..split]).unwrap_or(reference_bpm);
+    let last = average(&independent[split..]).unwrap_or(first);
+    (last / first).ln().abs()
+}
+
+fn tempo_segment_drift(segments: &[TempoSegment], reference_bpm: f64) -> f64 {
+    let tempos: Vec<f64> = segments
+        .iter()
+        .map(|segment| aligned_metrical_tempo(segment.bpm, reference_bpm))
+        .collect();
+    if tempos.len() < 2 {
+        return 0.0;
+    }
+    let minimum = tempos.iter().copied().fold(f64::INFINITY, f64::min);
+    let maximum = tempos.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if minimum > 0.0 && maximum.is_finite() {
+        (maximum / minimum).ln().abs()
+    } else {
+        0.0
+    }
 }
 
 fn aligned_metrical_tempo(local_bpm: f64, reference_bpm: f64) -> f64 {
@@ -3150,6 +3263,8 @@ mod tests {
         assert_eq!(left.metrical_confidence, right.metrical_confidence);
         assert_eq!(left.tempo_stability, right.tempo_stability);
         assert_eq!(left.is_constant_tempo, right.is_constant_tempo);
+        assert_eq!(left.tempo_behavior, right.tempo_behavior);
+        assert_eq!(left.beat_grid, right.beat_grid);
         assert_eq!(left.bpm_uncertainty, right.bpm_uncertainty);
         assert_eq!(left.grid_residual_ms, right.grid_residual_ms);
         assert_eq!(left.candidates.len(), right.candidates.len());
@@ -3205,6 +3320,20 @@ mod tests {
         let result = detect_bpm(&audio, sample_rate, &DetectBpmConfig::default()).unwrap();
         assert!((result.bpm - 119.987).abs() < 0.005, "{}", result.bpm);
         assert!(result.bpm_uncertainty.is_some_and(f64::is_finite));
+        assert!(result.beat_grid.is_some_and(|grid| {
+            grid.bpm.is_finite()
+                && grid.phase_samples >= 0.0
+                && grid.phase_samples < grid.period_samples
+                && grid.period_samples.is_finite()
+                && (grid.bpm - 119.987).abs() < 0.005
+                && ((grid.phase_samples / f64::from(sample_rate) - 0.173
+                    + grid.period_samples / f64::from(sample_rate) / 2.0)
+                    .rem_euclid(grid.period_samples / f64::from(sample_rate))
+                    - grid.period_samples / f64::from(sample_rate) / 2.0)
+                    .abs()
+                    < 0.02
+        }));
+        assert_eq!(result.tempo_behavior, TempoBehavior::Constant);
         assert!(result.confidence > 0.5);
         assert!(result.confidence.is_finite() && (0.0..=1.0).contains(&result.confidence));
         assert!(
@@ -3255,6 +3384,32 @@ mod tests {
     }
 
     #[test]
+    fn failed_chunk_processing_poisoned_state_cannot_be_finalized() {
+        let mut analyzer = BpmStreamAnalyzer::new(24_000, &DetectBpmConfig::default()).unwrap();
+        analyzer.spectral.sample_count = u64::MAX;
+        assert_eq!(
+            analyzer.process_chunk(&[0.5]),
+            Err(DetectBpmError::SampleCountOverflow)
+        );
+        assert_eq!(
+            analyzer.process_chunk(&[]),
+            Err(DetectBpmError::InvalidAnalysisState)
+        );
+        assert_eq!(
+            analyzer.finalize().unwrap_err(),
+            DetectBpmError::InvalidAnalysisState
+        );
+    }
+
+    #[test]
+    fn compressed_feature_storage_preserves_small_values_and_relative_precision() {
+        for value in [0.0_f32, 1.0e-7, 0.001, 0.1, 1.0, 100.0, 100_000.0] {
+            let decoded = decode_feature(encode_feature(value));
+            assert!((decoded - value).abs() <= (1.0 + value) * 0.0002);
+        }
+    }
+
+    #[test]
     fn streaming_stft_matches_batch_centered_frames_exactly() {
         let sample_rate = 22_050;
         let audio = clicks(107.0, 3.25, sample_rate, 0.173, 0.7);
@@ -3269,7 +3424,7 @@ mod tests {
                 .next_power_of_two()
         });
         let mut planner = RealFftPlanner::<f32>::new();
-        let mut expected = Vec::new();
+        let mut expected: RawFeatureFrames = Vec::new();
         let mut expected_activity = vec![0.0_f32; frame_count];
         for size in sizes {
             let current =
@@ -3277,7 +3432,13 @@ mod tests {
             for (activity, energy) in expected_activity.iter_mut().zip(&current[7]) {
                 *activity += *energy / 3.0;
             }
-            expected.push(current.into_iter().take(BAND_COUNT + 2).collect::<Vec<_>>());
+            expected.push(
+                current
+                    .into_iter()
+                    .take(BAND_COUNT + 2)
+                    .map(|channel| channel.into_iter().map(encode_feature).collect())
+                    .collect::<Vec<_>>(),
+            );
         }
         let mut stream = SpectralOnsetStream::new(sample_rate, 5.0).unwrap();
         for sample in audio {
@@ -3312,6 +3473,7 @@ mod tests {
         .unwrap();
         assert_results_equal(&result, &chunk_invariant_result);
         let batch = detect_bpm(&audio, sample_rate, &DetectBpmConfig::default()).unwrap();
+        assert_results_equal(&result, &batch);
         assert!((result.bpm - 123.456).abs() < 0.02, "{}", result.bpm);
         assert!((batch.bpm - 123.456).abs() < 0.02, "{}", batch.bpm);
         assert!((result.bpm - batch.bpm).abs() < 0.02);
@@ -3490,8 +3652,8 @@ mod tests {
         let result = detect_bpm(&audio, sample_rate, &DetectBpmConfig::default()).unwrap();
         assert!(
             !result.is_constant_tempo,
-            "stability={}",
-            result.tempo_stability
+            "stability={} behavior={:?} segments={:?}",
+            result.tempo_stability, result.tempo_behavior, result.tempo_segments
         );
         assert!(result.tempo_segments.iter().any(|segment| {
             segment.start_sample < sample_rate as u64 * 30 && (segment.bpm - 120.0).abs() < 0.4
@@ -3667,6 +3829,7 @@ mod tests {
             raw_bpm: 120.0,
             confidence: 0.9,
             autocorrelation: Vec::new(),
+            hypotheses: vec![(120.0, 0.9)],
         };
         let segments = make_segments(&[local], &events, 1_000, 30_000);
         assert_eq!(segments.len(), 2);
