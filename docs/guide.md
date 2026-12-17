@@ -13,6 +13,7 @@ This guide covers the library API. Build an application around
 - [Play backing tracks](#play-backing-tracks)
 - [Play tonic pads](#play-tonic-pads)
 - [Configure a pad WAV](#configure-a-pad-wav)
+- [Detect chords](#detect-chords)
 
 ## Start a sampler
 
@@ -586,3 +587,23 @@ fixed bank-wide factor when needed, then reduced smoothly as voices overlap
 to keep their combined peak in range.
 Use the controller's click, guide, track, and pad volume methods to balance
 their shared output.
+
+### Detect chords
+
+Build with the `bin` feature to use the chord command. Supply the major key,
+tempo, and beat offset in samples:
+
+```sh
+cargo run --no-default-features --features bin -- chords song.mp3 \
+  --key 6 --bpm 78 --beat-offset 23194
+```
+
+Each beat includes a Nashville chord label when the analysis supports one,
+along with an observation class and confidence. Uncertain harmonic beats may
+still carry a chord label; silence and non-harmonic observations remain
+separate. The optional `--repetition-refinement` switch lets confident,
+acoustically similar passages contribute limited evidence to uncertain beats
+on a second decoding pass. Its output reports the eligible source passage
+runs, source beats, supported target beats, and labels changed. It is off by
+default because it adds work and has not been shown to improve results
+consistently across recordings.

@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use samplerlib::algorithms::{
-    process_voice_cue, BeatOffsetStreamAnalyzer, BpmStreamAnalyzer, DetectBeatOffsetConfig,
-    DetectBpmConfig, DetectMusicalKeyConfig, MusicalKeyStreamAnalyzer, PcmSampleSource,
+    process_voice_cue, BeatOffsetStreamAnalyzer, BpmStreamAnalyzer, Chord, ChordStreamAnalyzer,
+    DetectBeatOffsetConfig, DetectBpmConfig, DetectChordsConfig, DetectDownbeatConfig,
+    DetectMusicalKeyConfig, DownbeatStreamAnalyzer, MusicalKeyStreamAnalyzer, PcmSampleSource,
     ProcessVoiceCueConfig,
 };
 use samplerlib::sample::AudioChunkReader;
@@ -45,10 +46,58 @@ enum Command {
         #[arg(long, help = "Track tempo in beats per minute")]
         bpm: f64,
     },
+    #[command(about = "Detect musical downbeat phase and signed first-bar offset")]
+    Downbeat {
+        #[arg(value_name = "AUDIO_FILE", help = "Input WAV or MP3 audio file")]
+        input: PathBuf,
+        #[arg(long, help = "Track tempo in beats per minute")]
+        bpm: f64,
+        #[arg(
+            long,
+            value_name = "SAMPLES",
+            help = "Beat phase offset in original-rate samples"
+        )]
+        beat_offset: u32,
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(2..=12), help = "Beats in each musical bar")]
+        beats_per_bar: u8,
+    },
     #[command(about = "Estimate the musical key of an audio file")]
     MusicalKey {
         #[arg(value_name = "AUDIO_FILE", help = "Input WAV or MP3 audio file")]
         input: PathBuf,
+    },
+    #[command(about = "Detect beat-synchronous chords from an audio file")]
+    Chords {
+        #[arg(value_name = "AUDIO_FILE", help = "Input WAV or MP3 audio file")]
+        input: PathBuf,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=11), help = "Major key pitch class: C=0, C#=1, ..., B=11")]
+        key: u8,
+        #[arg(long, help = "Tempo in beats per minute")]
+        bpm: f64,
+        #[arg(
+            long,
+            alias = "offset",
+            value_name = "SAMPLES",
+            help = "Beat phase offset in original-rate samples"
+        )]
+        beat_offset: u32,
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            help = "Known signed offset in beats; overrides automatic alignment"
+        )]
+        bar_offset: Option<i64>,
+        #[arg(
+            long,
+            value_parser = clap::value_parser!(f32),
+            help = "Confidence of the supplied bar offset"
+        )]
+        bar_offset_confidence: Option<f32>,
+        #[arg(
+            long,
+            help = "Use confident similar passages to refine uncertain chords"
+        )]
+        repetition_refinement: bool,
     },
     #[command(about = "Process a spoken cue and write a WAV file")]
     ProcessVoiceCue {
@@ -202,7 +251,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     match Args::parse().command {
         Command::Bpm { input } => run_bpm(&input),
         Command::BeatOffset { input, bpm } => run_beat_offset(&input, bpm),
+        Command::Downbeat {
+            input,
+            bpm,
+            beat_offset,
+            beats_per_bar,
+        } => run_downbeat(&input, bpm, beat_offset, beats_per_bar),
         Command::MusicalKey { input } => run_musical_key(&input),
+        Command::Chords {
+            input,
+            key,
+            bpm,
+            beat_offset,
+            bar_offset,
+            bar_offset_confidence,
+            repetition_refinement,
+        } => run_chords(
+            &input,
+            key,
+            bpm,
+            beat_offset,
+            bar_offset,
+            bar_offset_confidence,
+            repetition_refinement,
+        ),
         Command::ProcessVoiceCue {
             input,
             output,
@@ -565,6 +637,71 @@ fn run_beat_offset(path: &Path, bpm: f64) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn run_downbeat(
+    path: &Path,
+    bpm: f64,
+    beat_offset: u32,
+    beats_per_bar: u8,
+) -> Result<(), Box<dyn Error>> {
+    let config = DetectDownbeatConfig {
+        beats_per_bar,
+        ..DetectDownbeatConfig::default()
+    };
+    let mut analyzer: Option<DownbeatStreamAnalyzer> = None;
+    decode_mono_chunks(path, |rate, chunk| {
+        if analyzer.is_none() {
+            analyzer = Some(DownbeatStreamAnalyzer::new(
+                rate,
+                bpm,
+                beat_offset,
+                &config,
+            )?);
+        }
+        analyzer
+            .as_mut()
+            .ok_or_else(|| io::Error::other("downbeat analyzer was not initialized"))?
+            .process_chunk(chunk)?;
+        Ok(())
+    })?;
+    let result = analyzer
+        .ok_or_else(|| io::Error::other("downbeat analyzer was not initialized"))?
+        .finalize()?;
+    println!(
+        "Offset beats till first bar: {}",
+        result.offset_beats_till_first_bar
+    );
+    println!("Confidence: {:.3}", result.confidence);
+    println!("Bar phase confidence: {:.3}", result.bar_phase_confidence);
+    println!("Bar origin confidence: {:.3}", result.bar_origin_confidence);
+    println!("Candidate probability: {:.3}", result.candidate_probability);
+    if let Some(alternative) = result.alternative_offset_beats_till_first_bar {
+        println!("Alternative offset: {alternative}");
+        println!(
+            "Alternative confidence: {:.3}",
+            result.alternative_confidence.unwrap_or(0.0)
+        );
+        println!(
+            "Alternative candidate probability: {:.3}",
+            result.alternative_candidate_probability.unwrap_or(0.0)
+        );
+    } else {
+        println!("Alternative offset: --");
+        println!("Alternative confidence: --");
+        println!("Alternative candidate probability: --");
+    }
+    if let Some(opposite_sign) = result.opposite_sign_offset_beats_till_first_bar {
+        println!("Opposite-sign offset: {opposite_sign}");
+        println!(
+            "Opposite-sign candidate probability: {:.3}",
+            result.opposite_sign_candidate_probability.unwrap_or(0.0)
+        );
+    } else {
+        println!("Opposite-sign offset: --");
+        println!("Opposite-sign candidate probability: --");
+    }
+    Ok(())
+}
+
 fn run_musical_key(path: &Path) -> Result<(), Box<dyn Error>> {
     let mut analyzer = None;
     let (sample_rate, _) = decode_mono_chunks(path, |rate, chunk| {
@@ -610,6 +747,128 @@ fn run_musical_key(path: &Path) -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
+}
+
+fn run_chords(
+    audio_path: &Path,
+    key: u8,
+    bpm: f64,
+    beat_offset: u32,
+    bar_offset: Option<i64>,
+    bar_offset_confidence: Option<f32>,
+    repetition_refinement: bool,
+) -> Result<(), Box<dyn Error>> {
+    let (bar_offset, alignment_source, downbeat_prior_strength) = if let Some(offset) = bar_offset {
+        let confidence = bar_offset_confidence.unwrap_or(1.0);
+        if !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
+            return Err(io::Error::other("bar offset confidence must be between 0 and 1").into());
+        }
+        (offset, "explicit", confidence)
+    } else {
+        if bar_offset_confidence.is_some() {
+            return Err(io::Error::other("bar offset confidence requires --bar-offset").into());
+        }
+        let alignment = detect_downbeat_from_path(audio_path, bpm, beat_offset, 4)?;
+        (
+            alignment.offset_beats_till_first_bar,
+            "automatic",
+            alignment.bar_phase_confidence,
+        )
+    };
+    let downbeat_position = bar_offset.rem_euclid(4) as u8;
+    let mut analyzer: Option<ChordStreamAnalyzer> = None;
+    let (sample_rate, sample_count) = decode_mono_chunks(audio_path, |rate, chunk| {
+        if analyzer.is_none() {
+            analyzer = Some(ChordStreamAnalyzer::new(
+                rate,
+                bpm,
+                beat_offset,
+                key,
+                &DetectChordsConfig {
+                    downbeat_position,
+                    downbeat_prior_strength,
+                    repetition_refinement,
+                    ..DetectChordsConfig::default()
+                },
+            )?);
+        }
+        analyzer
+            .as_mut()
+            .ok_or_else(|| io::Error::other("chord analyzer was not initialized"))?
+            .process_chunk(chunk)?;
+        Ok(())
+    })?;
+    let result = analyzer
+        .ok_or_else(|| io::Error::other("chord analyzer was not initialized"))?
+        .finalize()?;
+    println!("Analyzed {sample_count} samples at {sample_rate} Hz");
+    println!("Key pitch class: {key}");
+    println!("Tempo: {bpm:.2} BPM; beat offset: {beat_offset} samples");
+    println!("Downbeat offset: {bar_offset} beats ({alignment_source})");
+    println!("Overall confidence: {:.3}", result.confidence);
+    if let Some(stats) = result.repetition_refinement {
+        println!(
+            "Repetition refinement: {} eligible source passages ({} beats), {} targets received evidence, {} chord labels changed",
+            stats.eligible_source_passages,
+            stats.eligible_source_beats,
+            stats.supported_target_beats,
+            stats.changed_labels
+        );
+    }
+    for beat in result.beats {
+        let label = beat
+            .chord
+            .map(format_chord)
+            .unwrap_or_else(|| format!("{:?}", beat.observation));
+        println!(
+            "Beat {} [{}..{}): {} (confidence {:.3}, acoustic {:.3}, observation {:?}, changed {})",
+            beat.beat_index,
+            beat.start_sample,
+            beat.end_sample,
+            label,
+            beat.confidence,
+            beat.acoustic_confidence,
+            beat.observation,
+            beat.is_chord_change
+        );
+    }
+    Ok(())
+}
+
+fn detect_downbeat_from_path(
+    path: &Path,
+    bpm: f64,
+    beat_offset: u32,
+    beats_per_bar: u8,
+) -> Result<samplerlib::algorithms::DetectDownbeatResult, Box<dyn Error>> {
+    let config = DetectDownbeatConfig {
+        beats_per_bar,
+        ..DetectDownbeatConfig::default()
+    };
+    let mut analyzer: Option<DownbeatStreamAnalyzer> = None;
+    decode_mono_chunks(path, |rate, chunk| {
+        if analyzer.is_none() {
+            analyzer = Some(DownbeatStreamAnalyzer::new(
+                rate,
+                bpm,
+                beat_offset,
+                &config,
+            )?);
+        }
+        analyzer
+            .as_mut()
+            .ok_or_else(|| io::Error::other("downbeat analyzer was not initialized"))?
+            .process_chunk(chunk)?;
+        Ok(())
+    })?;
+    analyzer
+        .ok_or_else(|| io::Error::other("downbeat analyzer was not initialized"))?
+        .finalize()
+        .map_err(Into::into)
+}
+
+fn format_chord(chord: Chord) -> String {
+    chord.to_string()
 }
 
 fn run_process_voice_cue(

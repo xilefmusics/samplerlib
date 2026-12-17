@@ -14,7 +14,6 @@ include = [
     "src/**/*.rs",
     "src/*.hpp",
     "tests/*.rs",
-    "examples/**",
     "docs/**",
     "README.md",
     "LICENSE",
@@ -32,21 +31,6 @@ name = "samplerlib"
 path = "src/main.rs"
 required-features = ["bin"]
 
-[[example]]
-name = "beat_offset_benchmark"
-path = "examples/beat_offset_benchmark.rs"
-required-features = ["detect-beat-offset"]
-
-[[example]]
-name = "musical_key_evaluation"
-path = "examples/musical_key_evaluation.rs"
-required-features = ["detect-musical-key"]
-
-[[example]]
-name = "mp3_detection_profile"
-path = "examples/mp3_detection_profile.rs"
-required-features = ["sampler", "detect-beat-offset", "detect-bpm", "detect-musical-key"]
-
 [features]
 default = ["sampler"]
 bin = [
@@ -55,6 +39,8 @@ bin = [
     "audio-reader",
     "detect-beat-offset",
     "detect-bpm",
+    "detect-chords",
+    "detect-downbeat",
     "detect-musical-key",
     "process-voice-cue",
 ]
@@ -72,6 +58,8 @@ sampler = [
 audio-reader = ["dep:symphonia"]
 detect-beat-offset = ["dep:realfft"]
 detect-bpm = ["dep:realfft"]
+detect-chords = []
+detect-downbeat = []
 detect-musical-key = ["dep:realfft", "dep:rubato"]
 process-voice-cue = ["dep:realfft", "dep:signalsmith-stretch", "dep:symphonia"]
 wasm = ["sampler", "cpal/wasm-bindgen"]

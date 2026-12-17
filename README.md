@@ -21,8 +21,8 @@ The crate is currently `0.3.x`; its public API may change before `1.0`.
   adjustable brightness.
 - Native device selection and separate click, pad, guide, and track output
   routes; browser playback through CPAL's WebAudio backend.
-- Optional streaming beat-grid offset and musical key detection, tempo
-  detection, and spoken-cue processing.
+- Optional streaming beat-grid offset, musical downbeat, key and chord
+  detection, tempo detection, and spoken-cue processing.
 
 ## Install
 
@@ -74,6 +74,8 @@ also needs a C++ compiler and libclang.
 | `audio-reader` | Yes | `sample::AudioChunkReader` for bounded WAV and MP3 decoding |
 | `detect-beat-offset` | No | Beat-grid phase detection with `BeatOffsetStreamAnalyzer` |
 | `detect-bpm` | No | BPM and tempo-change detection in `samplerlib::algorithms` |
+| `detect-chords` | No | Beat-synchronous Nashville chord recognition |
+| `detect-downbeat` | No | Musical bar phase and signed first-bar offset detection |
 | `detect-musical-key` | No | Key detection with `MusicalKeyStreamAnalyzer` |
 | `process-voice-cue` | No | Spoken-cue alignment and dynamics processing |
 | `wasm` | No | Sampler with CPAL's WebAudio backend for `wasm32-unknown-unknown` |
@@ -82,7 +84,7 @@ The algorithm features can be built without the sampler and its audio device
 dependencies:
 
 ```toml
-samplerlib = { version = "0.3.1", default-features = false, features = ["detect-beat-offset", "detect-bpm", "detect-musical-key", "process-voice-cue"] }
+samplerlib = { version = "0.3.1", default-features = false, features = ["detect-beat-offset", "detect-bpm", "detect-chords", "detect-downbeat", "detect-musical-key", "process-voice-cue"] }
 ```
 
 Enable `audio-reader` to use `sample::AudioChunkReader::open` on WAV or MP3
@@ -143,25 +145,12 @@ refinement. Voice cue processing still uses the algorithm's buffer-based API:
 ```sh
 cargo run --no-default-features --features bin -- bpm track.mp3
 cargo run --no-default-features --features bin -- beat-offset track.wav --bpm 120
+cargo run --no-default-features --features bin -- downbeat track.mp3 --bpm 120 --beat-offset 0 --beats-per-bar 4
+cargo run --no-default-features --features bin -- chords track.mp3 --key 0 --bpm 120 --beat-offset 0
+cargo run --no-default-features --features bin -- chords track.mp3 --key 0 --bpm 120 --beat-offset 0 --bar-offset=-1
 cargo run --no-default-features --features bin -- musical-key track.mp3
 cargo run --no-default-features --features bin -- process-voice-cue intro.mp3 --output intro-processed.wav
 ```
-
-## Profile detection on an MP3
-
-With `resources/example_key_F_sharp_bpm_78.mp3` in your checkout, run:
-
-```sh
-cargo run --release --example mp3_detection_profile --features detect-musical-key,detect-beat-offset,detect-bpm
-```
-
-Pass `-- path/to/track.mp3 120` to use another file and supply its tempo in BPM.
-The example measures streaming beat offset, BPM, and streaming musical key
-separately, then runs all three in one process. Each row includes MP3 decoding
-and reports wall time, process CPU time, peak Rust heap, and peak resident memory.
-The two streaming analyzers consume chunks of mono PCM. Beat offset uses a
-temporary WAV for final refinement, and key detection retains per-frame spectra.
-BPM detection still uses a full mono PCM buffer.
 
 ## Documentation
 
@@ -169,16 +158,17 @@ BPM detection still uses a full mono PCM buffer.
   output routing, and WebAssembly.
 - [Beat offset detection](docs/beat_offset_detection.md): estimate beat phase
   and optionally refine tempo over longer recordings.
+- [Musical downbeat detection](docs/downbeat_detection.md): estimate recurring
+  bar phase, signed first-bar offset, and alignment confidence.
 - [Musical key detection](docs/musical-key.md): estimate key, rank candidates,
   and identify sustained changes in key.
 - [Voice cue processing](docs/process_voice_cue.md): align and prepare spoken
   cues, inspect processing results, and handle review flags.
 - [CueBank format](docs/cuebank.md): named cues, anchors, binary layout, and
   resource limits.
-- [Beat offset benchmarks](docs/beat_offset_benchmarks.md): synthetic
-  accuracy and performance results for the detector.
 - [Audio algorithm CLI benchmarks](docs/algorithm_cli_benchmarks.md): release
-  timings for BPM, beat offset, and musical key on the bundled MP3.
+  timings, peak memory, detector results, and chord coverage for the bundled
+  recordings.
 - [Contributing](CONTRIBUTING.md): development setup and project checks.
 - [Changelog](CHANGELOG.md)
 - [Security policy](SECURITY.md)

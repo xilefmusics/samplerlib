@@ -41,34 +41,6 @@ Key scoring merges major and relative-minor hypotheses before ranking families. 
 
 Defaults use a 22,050 Hz analysis rate, 46 ms hop, tuning correction, HPSS, NNLS, twelve-second local windows, two-second local hops, and five key candidates. `KeyScoringWeights` can redistribute the source weights. The default minimum confidence is deliberately conservative; increase it to return fewer estimates or lower it when a tentative ranked result is useful.
 
-## Evaluation harness
-
-There is no annotated audio corpus in this repository. The release-mode evaluator accepts a tab-separated manifest with `expected_key`, `sample_rate`, and `path` columns. A key may use sharp or flat spelling. Use `?` or `unknown` for non-tonal recordings. Paths are relative to the manifest unless absolute. Each audio file is headerless mono little-endian `f32` PCM, so decoding and channel mixing can be done by the dataset-preparation tool without adding a decoder to the detector.
-
-```text
-expected_key<TAB>sample_rate<TAB>path
-C<TAB>22050<TAB>audio/c-major.f32le
-F#<TAB>44100<TAB>audio/f-sharp-minor.f32le
-unknown<TAB>22050<TAB>audio/percussion.f32le
-```
-
-The evaluator reads up to 4,096 samples at a time. Manifest timings include
-reading and converting the PCM data. Run the default evaluation with
-
-```text
-cargo run --release --example musical_key_evaluation --features detect-musical-key -- tracks.tsv
-```
-
-For a reproducible release-mode timing and allocation smoke check across all twelve families and their relative-minor progressions, run
-
-```text
-cargo run --release --example musical_key_evaluation --features detect-musical-key -- --synthetic
-```
-
-The generated signals provide a pipeline sanity check, not an estimate of real-recording accuracy.
-
-The evaluator reports exact, top-two, top-three, non-tonal false-positive, elapsed-time, average-time, and peak tracked allocation metrics. `--ablation` runs stages A–H, toggling single versus multiple key profiles, tuning correction, HPSS, NNLS chroma, chord compatibility, progression scoring, and temporal scoring. Compare stages on separate development and held-out manifests; the built-in harness does not claim that a component improves accuracy. The allocation counter measures live Rust allocations in the evaluator process, not operating-system resident set size.
-
 ## References
 
 - Krumhansl-Kessler probe-tone profiles: Carol L. Krumhansl, *Cognitive Foundations of Musical Pitch* (1990), profiles reproduced in [Humdrum's key-profile reference](https://extras.humdrum.org/man/keycor/) and [Partitura's key-identification implementation](https://partitura.readthedocs.io/en/v1.2.1/_modules/partitura/musicanalysis/key_identification.html).

@@ -1818,15 +1818,21 @@ fn score_recording(
     let second_index = rank(&global_scores)[1];
     let evidence =
         windows.iter().map(|window| window.reliability).sum::<f64>() / windows.len().max(1) as f64;
-    let consistency = global_consistency(&windows, &smoothed_states, best_index);
+    let (independent_window_count, consistency) =
+        independent_window_statistics(&windows, best_index);
     let tonal_concentration = key_tonal_concentration(frames, best_index);
-    let duration_factor = (duration / 25.0).sqrt().clamp(0.25, 1.0);
     let margin = (global_scores[best_index] - global_scores[second_index]).max(0.0);
     let margin_strength = (margin * 6.0).clamp(0.0, 1.0);
-    let raw_confidence = (0.15 + 0.55 * margin_strength + 0.30 * tonal_concentration)
-        * evidence.clamp(0.0, 1.0)
+    let independent_support = independent_evidence_strength(evidence, independent_window_count);
+    let candidate_certainty = 0.25 + 0.75 * margin_strength;
+    let tonal_certainty = 0.5 + 0.5 * tonal_concentration;
+    let harmonic_context =
+        harmonic_context_strength(chord_frames).max(temporal_chroma_diversity(frames));
+    let raw_confidence = independent_support
+        * candidate_certainty
+        * tonal_certainty
         * (0.35 + 0.65 * consistency)
-        * duration_factor;
+        * (0.4 + 0.6 * harmonic_context);
     let confidence = raw_confidence.clamp(0.0, 1.0);
     let detected = if evidence >= 0.12 && confidence >= config.minimum_confidence {
         Some(MusicalKey::from_pitch_class(best_index))
@@ -1904,8 +1910,9 @@ fn score_window(
         let energy_weight = (f64::from(frame.energy).ln_1p() / 2.0).clamp(0.2, 1.0);
         let nnls_weight = 0.75 + 0.25 * f64::from(frame.nnls_reliability);
         let harmonic_weight = 0.45 + 0.55 * f64::from(frame.harmonicity);
-        let weight =
-            f64::from(frame.spectral_reliability) * energy_weight * nnls_weight * harmonic_weight;
+        let weight = (f64::from(frame.spectral_reliability) * harmonic_weight).sqrt()
+            * energy_weight
+            * nnls_weight;
         frame_weights.push(weight);
         reliability_sum += weight;
         harmonicity_sum += weight * f64::from(frame.harmonicity);
@@ -2601,25 +2608,99 @@ fn last_known_state(states: &[Option<usize>]) -> Option<usize> {
     states.iter().rev().find_map(|state| *state)
 }
 
-fn global_consistency(windows: &[LocalWindow], states: &[Option<usize>], key: usize) -> f64 {
+fn independent_window_statistics(windows: &[LocalWindow], key: usize) -> (usize, f64) {
+    let mut count = 0;
+    let mut last_end = None;
     let mut support = 0.0;
     let mut total = 0.0;
     let mut local_consistency = 0.0;
-    let boundaries = window_boundaries(windows);
-    for (index, (window, state)) in windows.iter().zip(states).enumerate() {
-        let duration = boundaries[index + 1].saturating_sub(boundaries[index]) as f64;
-        let weight = duration * window.reliability;
-        total += weight;
-        local_consistency += weight * window.consistency;
-        if *state == Some(key) {
-            support += weight;
+    for window in windows {
+        let is_independent = match last_end {
+            Some(end) => window.start_sample >= end,
+            None => true,
+        };
+        if is_independent {
+            count += 1;
+            last_end = Some(window.end_sample);
+            let weight = window.reliability;
+            total += weight;
+            local_consistency += weight * window.consistency;
+            if rank(&window.scores)[0] == key {
+                support += weight;
+            }
         }
     }
-    if total > 0.0 {
+    let consistency = if total > 0.0 {
         0.7 * support / total + 0.3 * local_consistency / total
     } else {
         0.0
+    };
+    (count, consistency)
+}
+
+fn independent_evidence_strength(evidence: f64, independent_window_count: usize) -> f64 {
+    let effective_count = independent_window_count.min(9) as f64;
+    (1.0 - (-evidence.clamp(0.0, 1.0) * effective_count.sqrt()).exp()).clamp(0.0, 1.0)
+}
+
+fn harmonic_context_strength(events: &[ChordEvent]) -> f64 {
+    let transitions = events
+        .windows(2)
+        .filter(|pair| {
+            let left = pair[0].candidates[0];
+            let right = pair[1].candidates[0];
+            f64::from(pair[0].confidence.min(pair[1].confidence)) >= 0.04
+                && (left.root != right.root || left.quality != right.quality)
+        })
+        .count();
+    (transitions as f64 / 2.0).clamp(0.0, 1.0)
+}
+
+fn temporal_chroma_diversity(frames: &[TonalFrame]) -> f64 {
+    if frames.len() < 4 {
+        return 0.0;
     }
+    let mut total_chroma = [0.0f64; 12];
+    let mut total_weight = 0.0;
+    let mut blocks = [[0.0f64; 12]; 4];
+    let mut block_count = 0;
+    for block_index in 0..4 {
+        let start = block_index * frames.len() / 4;
+        let end = (block_index + 1) * frames.len() / 4;
+        let mut chroma = [0.0f64; 12];
+        let mut weight_sum = 0.0;
+        for frame in &frames[start..end] {
+            let weight = f64::from(frame.spectral_reliability);
+            weight_sum += weight;
+            for (pitch, value) in chroma.iter_mut().enumerate() {
+                *value += f64::from(frame.chroma[pitch]) * weight;
+                total_chroma[pitch] += f64::from(frame.chroma[pitch]) * weight;
+            }
+        }
+        if weight_sum > 1.0e-8 {
+            normalize_chroma_f64(&mut chroma);
+            blocks[block_count] = chroma;
+            block_count += 1;
+            total_weight += weight_sum;
+        }
+    }
+    if block_count < 2 || total_weight <= 1.0e-8 {
+        return 0.0;
+    }
+    normalize_chroma_f64(&mut total_chroma);
+    let mean_distance = blocks[..block_count]
+        .iter()
+        .map(|chroma| {
+            chroma
+                .iter()
+                .zip(total_chroma)
+                .map(|(left, right)| (left - right).abs())
+                .sum::<f64>()
+                * 0.5
+        })
+        .sum::<f64>()
+        / block_count as f64;
+    ((mean_distance - 0.03) / 0.25).clamp(0.0, 1.0)
 }
 
 fn key_tonal_concentration(frames: &[TonalFrame], key: usize) -> f64 {
@@ -3121,6 +3202,108 @@ mod tests {
 
         assert!(low < 0.1);
         assert!(high > low);
+    }
+
+    #[test]
+    fn independent_window_statistics_ignore_overlapping_windows() {
+        let windows = [(0, 12), (2, 14), (4, 16), (12, 24), (14, 26), (24, 36)].map(
+            |(start_sample, end_sample)| {
+                let mut scores = [0.1; 12];
+                scores[0] = if start_sample == 2 || start_sample == 4 || start_sample == 14 {
+                    0.9
+                } else {
+                    0.8
+                };
+                if scores[0] == 0.9 {
+                    scores[1] = 1.0;
+                }
+                LocalWindow {
+                    start_sample,
+                    end_sample,
+                    scores,
+                    reliability: 1.0,
+                    harmonicity: 0.0,
+                    consistency: 1.0,
+                }
+            },
+        );
+
+        let (count, consistency) = independent_window_statistics(&windows, 0);
+
+        assert_eq!(count, 3);
+        assert!((consistency - 1.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn independent_evidence_strength_saturates_for_long_recordings() {
+        assert_eq!(independent_evidence_strength(0.0, 9), 0.0);
+        assert!(independent_evidence_strength(0.3, 4) > independent_evidence_strength(0.3, 1));
+        assert_eq!(
+            independent_evidence_strength(0.3, 9),
+            independent_evidence_strength(0.3, 100)
+        );
+    }
+
+    #[test]
+    fn harmonic_context_requires_confident_chord_change() {
+        let event = |root, quality, confidence| ChordEvent {
+            confidence,
+            candidates: [
+                ChordCandidate {
+                    root,
+                    quality,
+                    likelihood: 1.0,
+                },
+                ChordCandidate::default(),
+                ChordCandidate::default(),
+            ],
+            ..ChordEvent::default()
+        };
+        let static_chord = [event(0, 0, 0.9), event(0, 0, 0.9)];
+        let one_change = [event(0, 0, 0.9), event(7, 0, 0.9)];
+        let two_changes = [event(0, 0, 0.9), event(7, 0, 0.9), event(5, 0, 0.9)];
+        let uncertain_change = [event(0, 0, 0.02), event(7, 0, 0.9)];
+
+        assert_eq!(harmonic_context_strength(&static_chord), 0.0);
+        assert_eq!(harmonic_context_strength(&one_change), 0.5);
+        assert_eq!(harmonic_context_strength(&two_changes), 1.0);
+        assert_eq!(harmonic_context_strength(&uncertain_change), 0.0);
+    }
+
+    #[test]
+    fn temporal_chroma_diversity_distinguishes_progressions_from_static_chords() {
+        let static_frame = TonalFrame {
+            chroma: std::array::from_fn(|pitch| {
+                if [0, 4, 7].contains(&pitch) {
+                    1.0 / 3.0
+                } else {
+                    0.0
+                }
+            }),
+            spectral_reliability: 1.0,
+            ..TonalFrame::default()
+        };
+        let static_chord = [static_frame; 8];
+        let progression = [[0, 4, 7], [7, 11, 2], [5, 9, 0], [9, 0, 4]]
+            .into_iter()
+            .flat_map(|chord| {
+                let chroma = std::array::from_fn(|pitch| {
+                    if chord.contains(&pitch) {
+                        1.0 / 3.0
+                    } else {
+                        0.0
+                    }
+                });
+                [TonalFrame {
+                    chroma,
+                    spectral_reliability: 1.0,
+                    ..TonalFrame::default()
+                }; 2]
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(temporal_chroma_diversity(&static_chord), 0.0);
+        assert!(temporal_chroma_diversity(&progression) > 0.2);
     }
 
     #[test]
