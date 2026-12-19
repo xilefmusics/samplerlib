@@ -1,7 +1,7 @@
 # samplerlib usage guide
 
 `samplerlib::sampler::Sampler` renders click, guide, track and pad audio.
-`samplerlib::router::Router` drives it from a native output device. Both
+`samplerlib::router::Router` drives it through CPAL or Web Audio. Both
 modules re-export the same audio types from `samplerlib::shared`.
 
 - [Control playback](#control-playback)
@@ -357,8 +357,8 @@ passing the sampler to `router.start`.
 Enable `router` for the `samplerlib::router` API. Enable
 `sampler` alongside it to use the sampler as the source. On native
 targets, `Router<S>` implements `AudioOutput` using CPAL. It opens 48 kHz
-PCM outputs with the exact channel count of each mix. The portable mixer,
-plans and traits also work on WebAssembly with a host-provided backend.
+PCM outputs with the exact channel count of each mix. On wasm32-unknown-unknown, use
+the [asynchronous browser router](#browser-output) or supply your own callback.
 
 To play a prepared source through the default stereo output, keep the returned
 router alive until playback ends. Call `stop()` to retrieve the source.
@@ -531,8 +531,7 @@ receiver's cumulative `dropped_events()` count.
 
 ## WebAssembly
 
-The `wasm` feature builds the sampler, assets and portable mixer for a
-host-provided audio callback. The track stretcher needs
+The `wasm` feature builds the sampler, assets, mixer and browser router. The track stretcher needs
 libclang and a WebAssembly C++ toolchain. Download and unpack WASI SDK 35.0
 for your host. [WASI SDK 35.0 release](https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-35)
 
@@ -557,10 +556,89 @@ directory for the version you depend on. If bindgen cannot find libclang,
 set `LIBCLANG_PATH` to the directory containing the host's libclang library.
 
 Load bytes with `Sample::from_wave_bytes` or `Sample::from_mp3_bytes`.
-Pass the decoded stereo frames to the sampler. In the host callback, call
-`AudioSource::render` or `Routing::render_and_mix` and send the resulting
-audio to the browser. The host manages the audio context, output selection
-and any conversion from 48 kHz. Poll events with `try_recv()`.
+Pass the decoded stereo frames to the sampler and poll events with
+`try_recv()`. If your host owns the audio context, keep using
+`AudioSource::render` or `Routing::render_and_mix` in its callback and
+handle any conversion from 48 kHz there.
+
+### Browser output
+
+For a custom source, `default-features = false, features = ["router"]`
+works without the C++ toolchain. Build your application with wasm-bindgen
+or wasm-pack and serve the generated JavaScript, snippets and WASM over
+HTTPS or localhost. The router loads an AudioWorklet from a blob URL,
+which your content security policy must allow.
+
+Browser device access and playback are asynchronous. The browser
+`Router<S>` has inherent async methods in place of the synchronous
+`AudioOutput` implementation. Call the picker directly from a user gesture.
+For a separate Play button, retain the router and selected ID between clicks.
+
+```rust
+use samplerlib::router::{
+    AudioSource, InterfaceId, OutputPlan, OutputTarget, Router, Routing,
+};
+
+async fn choose<S>(router: &mut Router<S>) -> Result<InterfaceId, Box<dyn std::error::Error>> {
+    if Router::<S>::supports_output_picker() {
+        return Ok(router.select_audio_output().await?.id);
+    }
+    Ok(Router::<S>::DEFAULT_INTERFACE)
+}
+
+async fn play<S: AudioSource + 'static>(
+    router: &mut Router<S>, id: InterfaceId, source: S,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let routing = match router.max_channel_count(id).await? {
+        8.. => Routing::separate_stereo(),
+        4.. => Routing::separate_mono(),
+        2.. => Routing::stereo(),
+        _ => Routing::mono(1, 0)?,
+    };
+    router.set_plan(OutputPlan::new(OutputTarget::new(id, routing), vec![])?).await?;
+    router.start(source).await?;
+    Ok(())
+}
+```
+
+When `supports_output_selection()` is true, you can also build a menu
+from `router.interfaces().await?`. The picker and sink switching are
+separate browser capabilities. The list includes the system default and
+permitted outputs. Device labels can be hidden. Keep IDs local to one
+router. The library never requests microphone access. Browser permissions
+and the `speaker-selection` policy can restrict the list or reject a switch.
+
+Inactive devices have empty `channel_counts`. Query `max_channel_count(id)`
+to probe a device before playback. The router uses discrete channels up to
+the Web Audio destination limit. Browsers with only media element sink
+switching use a media stream for non-default devices, limited to stereo.
+The OS and device determine how channels map to physical jacks. To split
+click and guide left from track and pad right, use this mix on a stereo output.
+
+```rust
+use samplerlib::router::{Bus, Route, Routing};
+
+let split = Routing::new(2, vec![
+    Route::mono(Bus::Click, 0),
+    Route::mono(Bus::Guide, 0),
+    Route::mono(Bus::Track, 1),
+    Route::mono(Bus::Pad, 1),
+])?;
+```
+
+Keep the router alive. Both `start` and live `set_plan` try targets in
+order until one opens. Only one device plays at a time. A failed switch
+keeps the previous plan. Switching replaces the context and may skip
+queued audio. On device changes, refresh the list and reapply a plan.
+There is no background retry. Poll `try_event()` for state changes,
+underruns and backend failures. Call `stop()` to retrieve the source.
+
+Rendering runs on the browser main thread. The worklet consumes three
+queued blocks of 512 frames by default (32 ms total at 48 kHz).
+`preferred_buffer_frames` adjusts each block between 128 and 4096 frames.
+Long main-thread tasks or background throttling can cause dropouts.
+Run `node --test src/router/browser/tests.mjs` with Node 22 or newer to test the
+browser adapter and worklet.
 
 ## Detect chords
 
