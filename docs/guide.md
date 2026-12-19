@@ -598,6 +598,14 @@ cargo run --no-default-features --features bin -- chords song.mp3 \
   --key 6 --bpm 78 --beat-offset 23194
 ```
 
+For 6/8, pass `--beats-per-bar 6` to both `downbeat` and `chords` and
+count eighth notes in `--bpm` and `--bar-offset`. Both commands default to
+four beats per bar. The BPM detector estimates a pulse without identifying
+the time signature. For example, 137 eighth notes per minute corresponds to
+`play --meter 6/8 --bpm 68.5 --track-bpm 68.5`. Playback uses quarter notes
+for whole-beat offsets too. Add any remaining eighth note to the frame
+offset at the track sample rate. Playback defaults to `--meter 4/4`.
+
 Each beat includes a Nashville chord label when the analysis supports one,
 along with an observation class and confidence. Uncertain harmonic beats may
 still carry a chord label; silence and non-harmonic observations remain

@@ -67,38 +67,7 @@ enum Command {
         input: PathBuf,
     },
     #[command(about = "Detect beat-synchronous chords from an audio file")]
-    Chords {
-        #[arg(value_name = "AUDIO_FILE", help = "Input WAV or MP3 audio file")]
-        input: PathBuf,
-        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=11), help = "Major key pitch class: C=0, C#=1, ..., B=11")]
-        key: u8,
-        #[arg(long, help = "Tempo in beats per minute")]
-        bpm: f64,
-        #[arg(
-            long,
-            alias = "offset",
-            value_name = "SAMPLES",
-            help = "Beat phase offset in original-rate samples"
-        )]
-        beat_offset: u32,
-        #[arg(
-            long,
-            allow_hyphen_values = true,
-            help = "Known signed offset in beats; overrides automatic alignment"
-        )]
-        bar_offset: Option<i64>,
-        #[arg(
-            long,
-            value_parser = clap::value_parser!(f32),
-            help = "Confidence of the supplied bar offset"
-        )]
-        bar_offset_confidence: Option<f32>,
-        #[arg(
-            long,
-            help = "Use confident similar passages to refine uncertain chords"
-        )]
-        repetition_refinement: bool,
-    },
+    Chords(ChordOptions),
     #[command(about = "Process a spoken cue and write a WAV file")]
     ProcessVoiceCue {
         #[arg(value_name = "AUDIO_FILE", help = "Input WAV or MP3 audio file")]
@@ -123,7 +92,73 @@ enum Command {
 }
 
 #[derive(Debug, ClapArgs)]
+struct ChordOptions {
+    #[arg(value_name = "AUDIO_FILE", help = "Input WAV or MP3 audio file")]
+    input: PathBuf,
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=11), help = "Major key pitch class: C=0, C#=1, ..., B=11")]
+    key: u8,
+    #[arg(long, help = "Tempo in beats per minute")]
+    bpm: f64,
+    #[arg(
+        long,
+        alias = "offset",
+        value_name = "SAMPLES",
+        help = "Beat phase offset in original-rate samples"
+    )]
+    beat_offset: u32,
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        help = "Known signed offset in beats; overrides automatic alignment"
+    )]
+    bar_offset: Option<i64>,
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(2..=12), help = "Beats in each musical bar")]
+    beats_per_bar: u8,
+    #[arg(
+            long,
+            value_parser = clap::value_parser!(f32),
+            help = "Confidence of the supplied bar offset"
+        )]
+    bar_offset_confidence: Option<f32>,
+    #[arg(
+        long,
+        help = "Use confident similar passages to refine uncertain chords"
+    )]
+    repetition_refinement: bool,
+}
+
+impl ChordOptions {
+    fn downbeat_position(&self, offset: i64) -> u8 {
+        offset.rem_euclid(i64::from(self.beats_per_bar)) as u8
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliMeter {
+    #[value(name = "4/4")]
+    FourFour,
+    #[value(name = "6/8")]
+    SixEight,
+}
+
+impl From<CliMeter> for Meter {
+    fn from(meter: CliMeter) -> Self {
+        match meter {
+            CliMeter::FourFour => Self::FourFourEighths,
+            CliMeter::SixEight => Self::SixEight,
+        }
+    }
+}
+
+#[derive(Debug, ClapArgs)]
 struct PlayOptions {
+    #[arg(
+        long,
+        value_enum,
+        default_value = "4/4",
+        help = "Playback meter, with BPM in quarter notes"
+    )]
+    meter: CliMeter,
     #[arg(
         long,
         value_name = "SAMPLE",
@@ -258,23 +293,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             beats_per_bar,
         } => run_downbeat(&input, bpm, beat_offset, beats_per_bar),
         Command::MusicalKey { input } => run_musical_key(&input),
-        Command::Chords {
-            input,
-            key,
-            bpm,
-            beat_offset,
-            bar_offset,
-            bar_offset_confidence,
-            repetition_refinement,
-        } => run_chords(
-            &input,
-            key,
-            bpm,
-            beat_offset,
-            bar_offset,
-            bar_offset_confidence,
-            repetition_refinement,
-        ),
+        Command::Chords(options) => run_chords(options),
         Command::ProcessVoiceCue {
             input,
             output,
@@ -411,7 +430,7 @@ fn run_play(options: PlayOptions) -> Result<(), Box<dyn Error>> {
         controller.set_key(key)?;
     }
 
-    controller.set_meter(Meter::FourFourEighths)?;
+    controller.set_meter(options.meter.into())?;
     controller.start()?;
 
     println!("audio devices:");
@@ -749,15 +768,17 @@ fn run_musical_key(path: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn run_chords(
-    audio_path: &Path,
-    key: u8,
-    bpm: f64,
-    beat_offset: u32,
-    bar_offset: Option<i64>,
-    bar_offset_confidence: Option<f32>,
-    repetition_refinement: bool,
-) -> Result<(), Box<dyn Error>> {
+fn run_chords(options: ChordOptions) -> Result<(), Box<dyn Error>> {
+    let ChordOptions {
+        input: ref audio_path,
+        key,
+        bpm,
+        beat_offset,
+        beats_per_bar,
+        bar_offset,
+        bar_offset_confidence,
+        repetition_refinement,
+    } = options;
     let (bar_offset, alignment_source, downbeat_prior_strength) = if let Some(offset) = bar_offset {
         let confidence = bar_offset_confidence.unwrap_or(1.0);
         if !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
@@ -768,14 +789,14 @@ fn run_chords(
         if bar_offset_confidence.is_some() {
             return Err(io::Error::other("bar offset confidence requires --bar-offset").into());
         }
-        let alignment = detect_downbeat_from_path(audio_path, bpm, beat_offset, 4)?;
+        let alignment = detect_downbeat_from_path(audio_path, bpm, beat_offset, beats_per_bar)?;
         (
             alignment.offset_beats_till_first_bar,
             "automatic",
             alignment.bar_phase_confidence,
         )
     };
-    let downbeat_position = bar_offset.rem_euclid(4) as u8;
+    let downbeat_position = options.downbeat_position(bar_offset);
     let mut analyzer: Option<ChordStreamAnalyzer> = None;
     let (sample_rate, sample_count) = decode_mono_chunks(audio_path, |rate, chunk| {
         if analyzer.is_none() {
@@ -785,6 +806,7 @@ fn run_chords(
                 beat_offset,
                 key,
                 &DetectChordsConfig {
+                    beats_per_bar,
                     downbeat_position,
                     downbeat_prior_strength,
                     repetition_refinement,
@@ -1064,6 +1086,44 @@ impl Drop for PcmSpool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_meter_defaults_and_six_eight_alignment() {
+        for (flags, meter) in [
+            (vec![], Meter::FourFourEighths),
+            (vec!["--meter", "6/8"], Meter::SixEight),
+        ] {
+            let Command::Play(options) =
+                Args::parse_from(["samplerlib", "play"].into_iter().chain(flags)).command
+            else {
+                panic!()
+            };
+            assert_eq!(Meter::from(options.meter), meter);
+        }
+        let args = [
+            "samplerlib",
+            "chords",
+            "song.mp3",
+            "--key",
+            "10",
+            "--bpm",
+            "137",
+            "--beat-offset",
+            "16850",
+        ];
+        let Command::Chords(defaults) = Args::parse_from(args).command else {
+            panic!()
+        };
+        assert_eq!(defaults.beats_per_bar, 4);
+        let Command::Chords(options) =
+            Args::parse_from(args.into_iter().chain(["--beats-per-bar", "6"])).command
+        else {
+            panic!()
+        };
+        assert_eq!(options.downbeat_position(-3), 3);
+        assert_eq!(options.downbeat_position(9), 3);
+        assert!(Args::try_parse_from(args.into_iter().chain(["--beats-per-bar", "0"])).is_err());
+    }
 
     #[test]
     fn guide_json_maps_to_a_track_arrangement_with_named_sections() {
