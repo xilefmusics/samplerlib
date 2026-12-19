@@ -12,8 +12,10 @@ categories = ["multimedia::audio"]
 include = [
     "src/*.rs",
     "src/**/*.rs",
+    "src/router/browser/*.js",
     "src/*.hpp",
     "tests/*.rs",
+    "src/router/browser/*.mjs",
     "docs/**",
     "README.md",
     "LICENSE",
@@ -48,7 +50,7 @@ bin = [
 ]
 shared = []
 sampler = ["shared", "dep:signalsmith-stretch", "dep:rtrb", "dep:triple_buffer", "dep:uuid"]
-router = ["shared", "dep:cpal", "dep:spin"]
+router = ["shared", "dep:cpal", "dep:spin", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 sampler-assets = [
     "shared",
     "audio-reader",
@@ -93,3 +95,8 @@ libc = "0.2"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal = { version = "0.18.2", optional = true }
 spin = { version = "0.9.9", default-features = false, features = ["spin_mutex", "std"], optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = { version = "0.3", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }

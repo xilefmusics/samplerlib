@@ -1,8 +1,8 @@
+use super::Report;
 use super::{
     AudioBlock, AudioInterface, AudioOutput, AudioSource, InterfaceId, OutputError, OutputEvent,
     OutputPlan, OutputState, OutputTarget, Routing, StartError, StereoFrame, SAMPLE_RATE,
 };
-use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -14,28 +14,6 @@ mod worker;
 
 use render::{Callback, Mixer, Signal};
 use worker::Worker;
-
-#[derive(Default)]
-struct Report {
-    state: OutputState,
-    events: VecDeque<OutputEvent>,
-}
-
-impl Report {
-    fn emit(&mut self, event: OutputEvent) {
-        if self.events.len() == 64 {
-            self.events.pop_front();
-        }
-        self.events.push_back(event);
-    }
-
-    fn set_state(&mut self, state: OutputState) {
-        if self.state != state {
-            self.state = state;
-            self.emit(OutputEvent::StateChanged(state));
-        }
-    }
-}
 
 enum Message {
     Configure(Arc<OutputPlan>, SyncSender<Result<(), OutputError>>),

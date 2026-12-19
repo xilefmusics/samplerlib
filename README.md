@@ -5,11 +5,11 @@
 
 `samplerlib` is a Rust audio library for live playback and audio preparation.
 It combines a metronome, backing tracks, spoken cues, and looping tonic pads
-in a 48 kHz engine with a separate router for native audio output.
+in a 48 kHz engine with a separate router for native and browser audio output.
 
 Use the [CLI](docs/cli.md) to play an arrangement or analyze a recording.
 Use the [Rust API](docs/guide.md) to render four stereo buses independently,
-route them to hardware, or mix them in a [browser callback](docs/guide.md#webassembly).
+route them to hardware, or select a [browser output and channels](docs/guide.md#browser-output).
 
 ## Quick start
 
@@ -74,7 +74,7 @@ and [link a guide to the track](docs/guide.md#guides-and-counts).
 | Feature | Enabled by default | Adds |
 | --- | :---: | --- |
 | `sampler` | Yes | Playback engine for borrowed tracks, clicks, cues, guides and pads |
-| `router` | Yes | Bus mixing, output plans and native CPAL playback |
+| `router` | Yes | Bus mixing, output plans and playback through CPAL or Web Audio |
 | `shared` | Yes | Audio blocks, buses, sample rate and `AudioSource` |
 | `sampler-assets` | Yes | WAV and MP3 sample loading and cue banks shared by the sampler and CLI |
 | `bin` | No | `samplerlib` command line for playback and audio algorithms |
@@ -85,7 +85,7 @@ and [link a guide to the track](docs/guide.md#guides-and-counts).
 | `detect-downbeat` | No | Musical bar phase and signed first-bar offset detection |
 | `detect-musical-key` | No | Key detection with `MusicalKeyStreamAnalyzer` |
 | `process-voice-cue` | No | Spoken-cue alignment and dynamics processing |
-| `wasm` | No | Sampler, assets, portable mixing and C++ allocation support for `wasm32-unknown-unknown` |
+| `wasm` | No | Sampler, assets, browser routing and C++ allocation support for `wasm32-unknown-unknown` |
 
 For analysis alone, disable the defaults and select the detectors you need.
 Add `audio-reader` to decode files in chunks, or supply PCM directly.
