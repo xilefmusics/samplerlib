@@ -1,11 +1,11 @@
-#[cfg(feature = "sampler")]
+#[cfg(feature = "sampler-assets")]
 use std::fs;
-#[cfg(any(feature = "sampler", feature = "bin", feature = "audio-reader"))]
+#[cfg(feature = "audio-reader")]
 use std::fs::File;
-#[cfg(feature = "sampler")]
+#[cfg(feature = "sampler-assets")]
 use std::io::Write;
 use std::io::{self, Cursor};
-#[cfg(any(feature = "sampler", feature = "bin", feature = "audio-reader"))]
+#[cfg(feature = "audio-reader")]
 use std::path::Path;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions};
@@ -15,18 +15,18 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-#[cfg(feature = "sampler")]
-const SAMPLE_RATE: u32 = 48_000;
-#[cfg(feature = "sampler")]
+#[cfg(feature = "sampler-assets")]
+use crate::shared::{StereoFrame, SAMPLE_RATE};
+#[cfg(feature = "sampler-assets")]
 const CHANNELS: u16 = 2;
 
-#[cfg(feature = "sampler")]
+#[cfg(feature = "sampler-assets")]
 #[derive(Clone, Debug)]
 pub struct Sample {
     samples: Vec<f32>,
 }
 
-#[cfg(feature = "sampler")]
+#[cfg(feature = "sampler-assets")]
 impl Sample {
     pub fn load_from_wave(path: impl AsRef<Path>) -> Result<Self, io::Error> {
         Self::from_wave_bytes(&fs::read(path)?)
@@ -109,6 +109,10 @@ impl Sample {
         &self.samples
     }
 
+    pub fn stereo_frames(&self) -> &[StereoFrame] {
+        self.samples.as_chunks::<2>().0
+    }
+
     pub fn into_samples(self) -> Vec<f32> {
         self.samples
     }
@@ -173,7 +177,7 @@ pub struct AudioChunkReader {
 }
 
 impl AudioChunkReader {
-    #[cfg(any(feature = "sampler", feature = "bin", feature = "audio-reader"))]
+    #[cfg(feature = "audio-reader")]
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         let extension = path
@@ -371,7 +375,7 @@ fn symphonia_error(error: SymphoniaError) -> io::Error {
     }
 }
 
-#[cfg(feature = "sampler")]
+#[cfg(feature = "sampler-assets")]
 fn invalid_input(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -380,10 +384,7 @@ fn invalid_data(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-#[cfg(all(
-    test,
-    any(feature = "sampler", feature = "bin", feature = "audio-reader")
-))]
+#[cfg(all(test, feature = "audio-reader"))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};

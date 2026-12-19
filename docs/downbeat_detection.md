@@ -6,8 +6,10 @@ sample rate, known BPM, sample offset of the beat grid, and a
 `DetectDownbeatConfig` containing the meter. It processes mono PCM in chunks
 and retains beat-level acoustic features rather than the recording.
 
-The result reports `offset_beats_till_first_bar` using the sampler's signed
-`TrackConfig` convention. It can be copied directly into that field. A negative
+The result reports `offset_beats_till_first_bar` in analysis beats.
+Copy it to `Track::offset_beats_till_first_bar` when the analysis and playback
+beat units match. For 6/8, see [offset conversion](cli.md#convert-analysis-offsets-for-playback).
+A negative
 value places the first designated bar before beat-grid index zero; a positive
 value places it after that many beats. Values separated by the meter share a
 recurring bar phase but can describe different musical origins. The result

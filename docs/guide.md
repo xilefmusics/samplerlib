@@ -1,63 +1,538 @@
 # samplerlib usage guide
 
-This guide covers the library API. Build an application around
-`SamplerController` to change playback while it runs.
+`samplerlib::sampler::Sampler` renders click, guide, track and pad audio.
+`samplerlib::router::Router` drives it from a native output device. Both
+modules re-export the same audio types from `samplerlib::shared`.
 
-## Contents
-
-- [Start a sampler](#start-a-sampler)
+- [Control playback](#control-playback)
+- [Register tracks and pads](#register-tracks-and-pads)
+- [Look up sampler assets](#look-up-sampler-assets)
+- [Guides and counts](#guides-and-counts)
+- [Observe playback from another thread](#observe-playback-from-another-thread)
+- [Schedule a transition](#schedule-a-transition)
+- [Track command results](#track-command-results)
+- [Render sampler audio](#render-sampler-audio)
+- [Play WAV clicks](#play-wav-clicks)
+- [Route audio to hardware](#route-audio-to-hardware)
+- [Listen for sampler events](#listen-for-sampler-events)
 - [WebAssembly](#webassembly)
-- [Choose an audio output](#choose-an-audio-output)
-- [Control playback from another thread](#control-playback-from-another-thread)
-- [Mix and inspect playback](#mix-and-inspect-playback)
-- [Play backing tracks](#play-backing-tracks)
-- [Play tonic pads](#play-tonic-pads)
-- [Configure a pad WAV](#configure-a-pad-wav)
 - [Detect chords](#detect-chords)
 
-## Start a sampler
+## Control playback
+
+Enable `sampler` and construct a `Sampler`. It owns playback state
+and borrows 48 kHz stereo frames. The feature uses Signalsmith Stretch and
+needs a C++ compiler and libclang. For offline rendering, enable
+only `sampler` with `default-features = false`. Import `SamplerControl` for
+transport settings, controller, observer and event methods. Import
+`ClickSampler`, `CueSampler`, `GuideSampler`, `TrackSampler` and `PadSampler`
+for the corresponding asset methods.
+
+Start with the [offline example](../README.md#render-your-first-block).
+It renders a block into four equal-length buffers in click, guide, track
+and pad order. See [rendering](#render-sampler-audio) for buffer ownership.
+
+The clock starts idle. Select assets before `start()` to launch on the first
+downbeat. `pause()` freezes playback until the next `start()`. `stop()` is
+terminal and takes effect at the next bar during playback, or immediately
+while paused or idle. A pad can sound while idle. Use `pad_select(id)` to
+choose a pad without starting it, then `pad_set_active(true)` to fade it in.
+Stopping the pad retains its selection through the release and EQ tail.
+
+`Bpm::new(value)` accepts positive finite values. Playback and track
+registration require 20–400 BPM. Both timing modes use four beats in 4/4
+and two groups of three eighth notes in 6/8. `Sampler::new()` uses a
+quarter-note tempo. At 120 BPM the bars last 96,000 and
+72,000 frames. `Sampler::with_timing(Timing::Musical)` uses the dotted
+quarter in 6/8, giving a 48,000-frame bar at 120 BPM. The standalone track
+and guide duration helpers use musical beats.
+
+Read applied values with `bpm()`, `key()`, `meter()`, `track_current()`,
+`guide_current()`, `pad_current()` and `guide_current_section()`.
+`position()` describes the next frame to render. Frame, bar and beat within
+the bar are zero-based. `beat_progress` ranges from zero inclusive to one
+exclusive. The frame counter shares the event timestamp origin.
+
+| Change | Default timing | Musical timing | Pending state |
+| --- | --- | --- | --- |
+| Tempo | Next bar | Next beat | `pending_bpm()` |
+| Key | Next render block | Next beat | `pending_key()` |
+| Meter | Next bar | Next bar | `pending_meter()` |
+| Track and guide switches | Next bar | Next bar | `track_pending()`, `guide_pending()` |
+| Pad switch during playback | Next beat | Next beat | `pad_pending()` |
+| Guide section jump | End of current section | End of current section | `guide_pending_section()` |
+
+The latest accepted request for each control wins. For switches, pass
+`Some(id)` to start and `None` to stop. `PendingSwitch::Start(id)`,
+`PendingSwitch::Stop` and `PendingSwitch::None` distinguish a queued start,
+a queued stop and no request. A guide start or section jump moves its linked
+track at the same frame. A guide switch clears jumps from the previous guide.
+`guide_jump_section(id)` returns `NoActiveGuide` without a current guide and
+`NotFound(id)` for a missing section.
+
+When a section is playing, `guide_jump_section(id)` and
+`PlaybackCommand::Jump` change the destination of its outgoing count-in.
+For example, queue a jump from A to C during bar 4 of an eight-bar A.
+With the default count, the guide announces C over bar 8 of A. During that
+bar the linked backing uses an equal-power crossfade from A to the audio
+immediately before C, so you hear C's pickup. C starts on the next beat.
+If the recording has less pickup audio available, the fade starts later.
+Jumping to the next section in sequence keeps the backing playing straight
+through. A later jump replaces the pending destination without restarting
+the count.
+
+Use the `*_gain_db` methods for decibels (0 dB is unity), `*_attack_ms` and
+`*_release_ms` for nonnegative milliseconds, and brightness from 0 to 1.
+Use finite values or negative infinity for silent gain. `sampler.send(command)`
+reports invalid controls directly. Infallible setters ignore invalid inputs.
+Use `sampler.playback(PlaybackCommand::SetVolume(bus, level))` for linear
+levels from 0 to 1. `SetMuted(bus, true)` gates a bus while keeping its level
+and playback position.
+
+## Register tracks and pads
+
+`Sample` decodes WAV or MP3 audio to interleaved stereo at 48 kHz.
+`stereo_frames()` borrows the same storage as a slice of left/right pairs.
+The samples must outlive the sampler. Local buffers work for offline
+rendering. For native output, see the [WAV click example](#play-wav-clicks).
+
+```rust
+use samplerlib::sample::Sample;
+use samplerlib::sampler::{
+    Bpm, Key, Pad, PadSampler, Sampler, SamplerControl, SamplerError,
+    Track, TrackSampler, Uuid,
+};
+
+fn prepare<'a>(backing: &'a Sample, tone: &'a Sample) -> Result<Sampler<'a>, SamplerError> {
+    let mut sampler = Sampler::new();
+    let track_id = Uuid::new_v4();
+    sampler.set_bpm(Bpm::new(96.0)?);
+    sampler.set_key(Key::D);
+    sampler.track_register(Track {
+        id: track_id,
+        bpm: Bpm::new(96.0)?,
+        key: Key::D,
+        samples: backing.stereo_frames(),
+        ..Track::default()
+    })?;
+    sampler.track_switch(Some(track_id))?;
+
+    let pad_id = Uuid::new_v4();
+    sampler.pad_register(Pad {
+        id: pad_id,
+        key: Key::D,
+        samples: tone.stereo_frames(),
+        loop_crossfade_frames: 2400.min(tone.frames() / 2),
+        ..Pad::default()
+    })?;
+    sampler.pad_select(pad_id)?;
+    sampler.pad_set_active(true);
+    sampler.start()?;
+    Ok(sampler)
+}
+```
+
+The track's BPM and key describe the recording. To play it unchanged,
+set the sampler to the same BPM and key before starting it.
+`offset_frames_till_first_beat` measures frames at 48 kHz.
+`offset_beats_till_first_bar` adds a signed number of source beats.
+Pad loops can overlap by up to half their length. Choose
+`LoopCrossfade::EqualPower` (default) or `LoopCrossfade::Linear`.
+Use `pad_set_eq` with `TonicPadEqConfig` to adjust the brightness range
+and smoothing time.
+
+## Look up sampler assets
+
+With the `sampler` feature, assign each cue, track, guide, and pad a non-nil
+`id` before registering it. Use `samplerlib::sampler::Uuid` to supply an
+existing UUID or generate one with `Uuid::new_v4()`. Use the same ID for lookup,
+selection, and removal. The `cue_get(id)`, `track_get(id)`, `guide_get(id)`,
+and `pad_get(id)` methods borrow the matching asset and return `None` if the ID
+is missing.
+
+Register and unregister assets outside the audio callback. Registration rejects
+invalid assets with `InvalidAsset(id)` and duplicate IDs within the same asset
+list with `DuplicateId(id)`. Selection and removal of unknown IDs return
+`NotFound(id)`. Rejected operations preserve the current and pending state.
+
+Use `cue_unregister`, `track_unregister`, `guide_unregister` and `pad_unregister`
+to remove assets. An active or scheduled asset, or a track referenced by a
+registered guide, returns `AssetInUse(id)`. Stop playback of that asset and
+wait for the stop to take effect before removing it. Unregistering leaves
+ownership of borrowed samples with the caller.
+
+Set `Guide::track_id` to `Some(track.id)` to link a registered track, or use
+`None` for a standalone guide. Register the track before calling
+`guide_register(guide)`. A guide needs at least one section. Section and
+event IDs must be non-nil and unique within the guide. Missing linked tracks
+return `NotFound(id)`.
+
+`GuideSection::new(duration_beats)` generates a section ID. Durations must be
+positive. `GuideSectionEvent::new(offset_beats)` generates an event ID. The
+offset starts at zero and must be less than the section duration. Duplicating
+a section preserves offsets and generates new section and event IDs.
+
+## Guides and counts
+
+A linked guide and its backing share the opening count, jumps and loops.
+Stopping that guide clears its linked backing. Stopping a standalone guide
+leaves an independently selected track playing. Use
+`PlaybackCommand::SetGuideEnabled(false)` to silence speech and retain the
+arrangement. A track without sections skips its opening count when speech
+is disabled and no count was requested.
+
+Use `register_named_cue(cue, name, anchor_frames)` for speech. Register
+“one” through “six” for numbers, then call `set_section_name(section_id, name)`
+to match the longest normalized cue prefix. A cue with the section UUID
+also works as its title. Registering another cue refreshes the matches.
+`GuideSectionEvent` emits a timestamped `Custom` event at its beat offset.
+
+`PlaybackCommand::CountIn(None)` requests a plain count on the next bar
+after playback begins. Pass `Some(cue_id)` to replace the first number.
+The default count speaks four numbers in 4/4 and six in the default 6/8
+timing. Musical timing uses two numbers in 6/8. A custom
+`cue_set_count_in` pattern uses one token per musical beat. For section
+transitions, the pattern ends at the section boundary, so a two-token
+pattern plays over the last two beats of the outgoing section.
+Use `<title>` for the title slot and `.` for a rest.
+
+`PlaybackCommand::Launch` starts or resumes transport and mutes the old
+backing until the coordinated launch. `ApplyChanges(BarChange)` reserves
+one change after playback begins, with optional section index and loop
+state. Invalid destinations skip the whole change. A second pending
+launch or bar change returns `SamplerError::Busy`.
+
+## Observe playback from another thread
+
+Before moving the sampler to the audio thread, take `sampler.observer()`,
+`sampler.controller()` and `sampler.listen()` once each. Keep the returned
+handles on the application side. Each subsequent request returns `None`.
+
+```rust
+use samplerlib::sampler::SamplerObserver;
+
+fn read_position(observer: &mut SamplerObserver) -> u64 {
+    let state = observer.snapshot();
+    state.position.frame
+}
+```
+
+The sampler publishes a complete `SamplerSnapshot` after each block. This triple buffer lets the
+observer read the latest published transport position, tempo, key, meter,
+asset IDs, section and pending changes without locking the audio thread.
+The zero-based `loop_section` includes the target of a queued looping jump.
+Index `gain_db` and `muted` by `Bus` (for example, `state.gain_db[Bus::Pad as usize]`).
+The snapshot also reports click availability and activity, pad brightness,
+and pad and track attack and release times in milliseconds.
+Slow readers skip intermediate states. The last snapshot remains readable
+after the publisher is dropped.
+
+## Schedule a transition
+
+Use one `Transition` to change multiple controls on the same downbeat.
+Every field applies at the next bar, including tempo, key and pad changes
+that normally apply on the next beat. Omitted fields keep their values.
+Use `PendingSwitch::Stop` to explicitly clear a selection.
+
+```rust
+use samplerlib::sampler::{
+    Bpm, CommandId, Key, PendingSwitch, SamplerCommand, SamplerController,
+    SamplerError, Transition, Uuid,
+};
+
+fn start_song(controller: &mut SamplerController, guide: Uuid) -> Result<CommandId, SamplerError> {
+    controller.try_send(SamplerCommand::Transition(Transition {
+        bpm: Some(Bpm::new(132.0)?),
+        key: Some(Key::D),
+        guide: PendingSwitch::Start(guide),
+        ..Transition::default()
+    }))
+}
+```
+
+The transition occupies one queue slot. `SamplerCommand::apply` validates
+every referenced asset before calling `SamplerControl::schedule_transition` once.
+Direct implementations must also validate the whole request before changing
+pending state. Reject empty requests, missing assets and explicit track
+selections that conflict with a guide's linked track. Include the linked
+track in the transition. A later accepted request that overrides any member
+supersedes the entire pending transition. Never apply a partial transition.
+
+## Track command results
+
+The sampler creates a bounded 128-entry queue when you take its controller.
+Send transport and arrangement requests with
+`SamplerCommand::Playback(PlaybackCommand::Start)` and the other
+`PlaybackCommand` variants. `try_send` returns a
+controller-local `CommandId` on successful enqueue or reports
+`CommandQueueFull` or `ControllerDisconnected` without blocking.
+
+The sampler drains the commands present at the start of each render block.
+When implementing a custom sampler, use `commands.drain()` to process the queued
+`QueuedCommand` entries in order. Later arrivals wait until the next block.
+If the queue belongs to the sampler, read `pending_count()` once and call
+`try_recv()` that many times so each borrow ends before dispatch.
+
+Pass the result of `queued.command.apply(sampler)` to
+`events.acknowledge(frame, queued, result)`. Hosts implementing a subset of
+the playback traits can match the commands directly. The helper emits
+`CommandRejected { id, reason }` on error or `CommandApplied { id }` for
+immediate changes and returns `None`. For a successful scheduled change,
+store the returned ID alongside the pending change. Emit `CommandApplied`
+at its actual frame or `CommandRejected` with `CommandRejection::Superseded`
+if replaced. Emit one result for the whole transition.
+
+Listen before sending commands. Results share the bounded event queue.
+If `dropped_events()` increases, refresh visible state from the observer.
+A snapshot cannot recover the outcome of every missed command.
+
+## Render sampler audio
+
+The `shared` feature provides `samplerlib::shared` without external
+dependencies. Both `sampler` and `router` enable it independently
+and re-export its audio types. `Bus::ALL` follows the slice order of
+`AudioBlock::into_slices()`.
+
+The sampler uses a fixed sample rate of 48,000 Hz, exposed as
+`samplerlib::shared::SAMPLE_RATE`. Prepare input samples as stereo
+`f32` frames at that rate before registering them.
+
+Register assets and take the optional handles before entering the callback.
+The sampler prepares the stretch processor on first track registration and shares
+pitch filters across pads. It renders from borrowed slices and uses at most
+four overlapping pad voices. The host owns the output buffers, routing,
+device resampling and draining after the final block.
+
+Create the output block with `AudioBlock::new(click, guide, track, pad)`. The
+constructor returns `shared::AudioBlockLengthMismatch` if the slices have
+different frame counts. Sampler code can convert it to `SamplerError` with `?`.
+In an `AudioSource::render` implementation, call `block.into_slices()` to obtain
+the four mutable slices in that order.
+
+`AudioSource::render` overwrites every frame of each slice and writes silence to
+outputs with no audio. Callers can reuse the slices without clearing them
+between calls and mix the outputs after rendering.
+
+## Play WAV clicks
+
+Play two WAV clicks at 96 BPM on the default stereo output. The sampler
+borrows the decoded audio, so this example keeps both samples in static
+storage for the lifetime of the hardware callback.
 
 ```rust,no_run
+use samplerlib::router::{AudioOutput, OutputPlan, OutputTarget, Router, Routing};
 use samplerlib::sample::Sample;
-use samplerlib::sampler::{Meter, PlaybackError, Sampler};
+use samplerlib::sampler::{Bpm, ClickSampler, Sampler, SamplerControl};
+use std::sync::OnceLock;
 
-fn main() -> Result<(), PlaybackError> {
-    let mut sampler = Sampler::new()?;
-    let events = sampler.listen().ok_or("sampler is already being listened to")?;
-    sampler.register_click_hard(Sample::load_from_wave("hard.wav")?)?;
-    sampler.register_click_soft(Sample::load_from_wave("soft.wav")?)?;
-    let controller = sampler.get_controller();
-    controller.set_bpm(96.0)?;
-    controller.set_meter(Meter::SixEight)?;
-    controller.start()?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    static CLICKS: OnceLock<[Sample; 2]> = OnceLock::new();
+    let clicks = [Sample::load_from_wave("hard.wav")?, Sample::load_from_wave("soft.wav")?];
+    let [hard, soft] = CLICKS.get_or_init(|| clicks);
+    let mut sampler = Sampler::new();
+    sampler.click_register_hard(hard.stereo_frames());
+    sampler.click_register_soft(soft.stereo_frames());
+    sampler.set_bpm(Bpm::new(96.0)?);
+    sampler.start()?;
+
+    let mut router = Router::new();
+    let device = router.interfaces()?.into_iter()
+        .find(|d| d.is_default && d.channel_counts.contains(&2))
+        .ok_or("No default 48 kHz stereo output")?;
+    let target = OutputTarget::new(device.id, Routing::stereo());
+    router.set_plan(OutputPlan::new(target, vec![])?)?;
+    router.start(sampler)?;
     std::thread::sleep(std::time::Duration::from_secs(5));
-    controller.stop()?;
-    for event in events {
-        eprintln!("{event:?}");
-    }
+    router.stop();
     Ok(())
 }
 ```
 
-Click samples can be registered independently with `register_click_hard` and
-`register_click_soft` while the sampler is running. Count-in numbers come from
-cue bank entries named `one` through `six`.
+Keep the router alive for as long as you want audio. For interactive
+control, [take the handles](#observe-playback-from-another-thread) before
+passing the sampler to `router.start`.
 
-`Sampler::new()` opens the system default output. Audio stays silent until the
-controller starts it. Keep the sampler alive while it plays. On native targets,
-the sampler retries the current default output if its active device stops
-working.
+## Route audio to hardware
 
-- In 4/4, BPM counts quarter notes. The hard sample plays on each beat and
-  the soft sample plays on the intervening eighth notes.
-- In 6/8, BPM counts quarter notes. At 75 BPM, the sampler plays 150 eighth-note
-  clicks per minute. In weighted mode, the hard sample plays on counts 1 and 4,
-  and the soft sample plays on counts 2, 3, 5, and 6.
-- The tempo range is 20–400 BPM.
+Enable `router` for the `samplerlib::router` API. Enable
+`sampler` alongside it to use the sampler as the source. On native
+targets, `Router<S>` implements `AudioOutput` using CPAL. It opens 48 kHz
+PCM outputs with the exact channel count of each mix. The portable mixer,
+plans and traits also work on WebAssembly with a host-provided backend.
+
+To play a prepared source through the default stereo output, keep the returned
+router alive until playback ends. Call `stop()` to retrieve the source.
+
+```rust
+use samplerlib::router::{
+    AudioOutput, AudioSource, Router, OutputPlan, OutputTarget, Routing,
+};
+
+fn start_stereo<S: AudioSource + 'static>(
+    source: S,
+) -> Result<Router<S>, Box<dyn std::error::Error>> {
+    let mut router = Router::new();
+    let device = router.interfaces()?.into_iter()
+        .find(|d| d.is_default && d.channel_counts.contains(&2))
+        .ok_or("No default 48 kHz stereo output")?;
+    let target = OutputTarget::new(device.id, Routing::stereo());
+    router.set_plan(OutputPlan::new(target, vec![])?)?;
+    router.start(source)?;
+    Ok(router)
+}
+```
+
+The native router prepares streams on a worker thread. It starts on the first
+available target and returns the source if none can open. A live plan change
+requires the new primary to open successfully. Changing only the mix reuses
+the stream. Standbys play silence. When the active stream fails, the worker
+selects a ready backup and retries missing devices every 500 ms. A returning
+primary stays on standby until selected or needed. Recovery runs independently
+of polling. The event queue retains the latest 64 notifications and can
+coalesce repeated underruns. Use `state()` to refresh the current selection.
+
+The active callback pulls audio directly from the source. The four buses share
+32 KiB of preallocated scratch space across all devices. The router renders
+callbacks larger than 1,024 frames in successive blocks. It mixes directly
+into `f32` outputs. Other formats use a preallocated conversion buffer per
+stream and integer outputs saturate at full scale. Keep `AudioSource::render`
+free of allocations, blocking calls and device management.
+
+On the control thread, call `interfaces()` and let the user choose by
+`InterfaceId`. IDs identify devices across refreshes within the backend session.
+Names may repeat. Each interface reports the channel counts it can accept at 48 kHz. Choose a separate mix for each device.
+
+```rust
+use samplerlib::router::{
+    AudioOutput, InterfaceId, OutputError, OutputPlan, OutputTarget, Routing,
+};
+
+fn select(output: &mut impl AudioOutput, main: InterfaceId, backup: InterfaceId)
+    -> Result<(), OutputError>
+{
+    let mut primary = OutputTarget::new(main, Routing::separate_stereo());
+    primary.preferred_buffer_frames = std::num::NonZeroU32::new(128);
+    let fallback = OutputTarget::new(backup, Routing::stereo());
+    output.set_plan(OutputPlan::new(primary, vec![fallback])?)
+}
+```
+
+Each target can request a buffer size in frames. `OutputTarget::new` leaves
+the preference at `None` for the device default. A request is a hint, so a
+backend can use another supported size. At 48 kHz, 128 frames span about
+2.67 ms. Read `OutputState::Playing { interface, buffer_frames }` from
+`state()` or a `StateChanged` event after startup and each switch.
+`buffer_frames` reports the negotiated size, or `None` for a variable or
+unknown size. Always use the actual callback length when rendering.
+
+Channel indices start at zero. `Routing::mono(8, 3)?` sends everything to
+the fourth output of an eight-channel stream. `separate_mono()` uses four
+outputs in click, guide, track, pad order. `separate_stereo()` uses four
+successive left/right pairs in that order. `stereo()` mixes all buses to one
+pair. Check the backup mix before a show since it may send click and guide to
+the audience.
+
+For a custom mix, pass a stream width and a vector of routes to
+`Routing::new`. Each route adds `left * left_gain + right * right_gain` to
+one output. Repeat a bus to feed multiple outputs or omit it to mute it.
+`Route::mono` averages left and right. `Routing::mix` overwrites an interleaved
+buffer of exactly `frames * channels` samples, silences unused outputs and
+does no clipping or normalization. Leave headroom when summing signals.
+
+Every `SamplerControl` implementation supports `AudioSource`. Implement `render` in a separate
+`impl AudioSource` block when defining a sampler. A custom source only needs
+`AudioSource`, which is available from both modules.
+
+Hardware playback requires `AudioOutput::Source: AudioSource + 'static`
+because the callback can outlive the call to `start`. The source can own
+its samples in a `Vec<StereoFrame>` or share them through an
+`Arc<[StereoFrame]>`. The built-in sampler borrows its assets, so use
+static slices for hardware playback. A sampler storing slices borrowed from local variables
+can still render offline with `AudioSource::render` or `Routing::render_and_mix`.
+
+Set the plan first, then take any controller, observer or event receiver
+before moving the sampler into the output. Keep those handles across retries.
+The following helper expects a configured output.
+
+```rust
+use samplerlib::router::{AudioOutput, StartError};
+use samplerlib::sampler::SamplerControl;
+
+fn play<S: SamplerControl + 'static>(
+    output: &mut impl AudioOutput<Source = S>,
+    sampler: S,
+) -> Result<(), StartError<S>> {
+    output.start(sampler)
+}
+```
+
+On failure, inspect `failure.error`, correct the plan if necessary and retry
+with `output.start(failure.source)`. On success, `stop()` returns the concrete
+source when playback ends.
+
+Backend implementations follow these rules.
+
+- `start` requires a plan and a stopped output. Return `MissingPlan` or
+  `AlreadyStarted` if those conditions fail. Every startup error must return
+  the submitted source in `StartError` and leave any active source untouched.
+  The active device drives rendering.
+  For each callback, pass the source, an `AudioBlock` over four preallocated
+  slices and the device buffer to `Routing::render_and_mix`. It validates
+  the buffer before rendering once. Standby devices must never advance the source.
+- `set_plan` configures a stopped output or replaces a live plan. Prepare the
+  new primary before switching at a block boundary. If preparation fails,
+  keep the previous plan and stream. Retain the same source across switches.
+- Prepare standby streams where possible. On loss, emit `InterfaceLost` and
+  immediately use `first_ready` with the failed device excluded. It checks
+  the primary then fallbacks in priority order. Never wait for a device to
+  reopen before using a ready backup. Driver notification and stream startup
+  can still cause an audible gap.
+- If none are ready, enter `WaitingForInterface` and retry automatically.
+  Stay on a working backup until another selection or failure. Emit
+  `StateChanged` on transitions and `Underrun` on starvation. Poll
+  `try_event()` for notifications and `state()` for the actual active device.
+- Pause rendering while waiting for an interface. `stop()` cancels recovery,
+  stops callbacks and returns the source, or `None` if already stopped.
+
+## Listen for sampler events
+
+Call `SamplerControl::listen()` once before moving the sampler to the audio thread.
+The first call returns a receiver. Later calls return `None`, even if the
+receiver has been dropped. On native targets, move the receiver to a worker.
+
+```rust
+use samplerlib::sampler::{SamplerControl, SamplerEvent};
+
+fn listen_for_beats(sampler: &mut dyn SamplerControl) -> std::thread::JoinHandle<()> {
+    let events = sampler.listen().expect("listener already taken");
+    std::thread::spawn(move || {
+        while let Ok(timed) = events.recv() {
+            if timed.event == SamplerEvent::Beat {
+                println!("Beat at frame {}", timed.frame);
+            }
+        }
+    })
+}
+```
+
+When rendering ends, drop the sampler before joining the worker. The receiver
+drains queued events before reporting disconnection. Native `recv()` sleeps
+for 1 ms between empty reads, so delivery can lag behind rendering. On wasm32
+or in a UI loop, use `try_recv()` until it returns `TryRecvError::Empty` or
+`TryRecvError::Disconnected`.
+
+Sampler implementations should create a `SamplerEvents` queue with a nonzero
+capacity before rendering and delegate `listen()` to it. Call
+`emit(frame, event)` with the zero-based frame number since rendering began,
+including the offset within the current block. Events before subscription
+are ignored. The queue preserves emission order, including events on the same
+frame. If the queue fills, it discards the incoming event and increments the
+receiver's cumulative `dropped_events()` count.
 
 ## WebAssembly
 
-The `wasm` feature uses CPAL's WebAudio backend. The track stretcher needs
+The `wasm` feature builds the sampler, assets and portable mixer for a
+host-provided audio callback. The track stretcher needs
 libclang and a WebAssembly C++ toolchain. Download and unpack WASI SDK 35.0
 for your host. [WASI SDK 35.0 release](https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-35)
 
@@ -81,517 +556,17 @@ Use the same environment when building an application that depends on
 directory for the version you depend on. If bindgen cannot find libclang,
 set `LIBCLANG_PATH` to the directory containing the host's libclang library.
 
-Create `Sampler::new()` from a browser user gesture so the browser can start its
-audio context. The render timeline
-runs from the WebAudio callback without spawning Rust threads. Sample
-registrations are applied synchronously on the calling thread. Browser device
-selection is controlled by the browser, so `set_audio_device` is unavailable.
-
-Browser code should load audio bytes itself and use `Sample::from_wave_bytes`
-with `register_track`, `register_cue`, or `register_pad`. Native code can load
-audio with `Sample::load_from_wave` or `Sample::load_from_mp3`. The track
-stretcher runs in WebAssembly. Read available events with `try_recv()` from
-the browser event loop so WebAudio can continue rendering.
-
-## Choose an audio output
-
-`Sampler::new()` starts on the system default output. List output devices and
-switch to one while the sampler is running:
-
-```rust,ignore
-let sampler = Sampler::new()?;
-let devices = sampler.list_audio_devices()?;
-for (index, device) in devices.iter().enumerate() {
-    println!("{index}: {}", device.name());
-}
-sampler.set_audio_device(&devices[0])?;
-```
-
-With `Sampler::new()`, the sampler reconnects to the system default output if
-the active device becomes unavailable.
-
-On native targets, you can route the click, pad, guide, and track to separate
-stereo output pairs. Each `AudioOutputRoute` selects a device by the ID returned
-by `AudioDevice::id()` and a zero-based `channel_start`. Set `device_id` to
-`None` to use the system default output. For example, provide a route for each
-group and construct the sampler like this:
-
-```rust,ignore
-use samplerlib::sampler::{AudioOutputRoute, Sampler};
-
-let route = |device_id, channel_start| AudioOutputRoute {
-    device_id,
-    channel_start,
-};
-let routes = [
-    route(Some(click_device_id), 0),
-    route(Some(pad_device_id), 0),
-    route(Some(guide_device_id), 0),
-    route(Some(track_device_id), 0),
-];
-let sampler = Sampler::new_with_audio_output_routes(routes)?;
-```
-
-The route array order is click, pad, guide, then track. A route writes to two
-adjacent channels beginning at `channel_start`; the device must support that
-pair. Routes can use different devices, or separate channel pairs on a device
-with enough output channels. Use `sampler.set_audio_output_route(index, route)`
-to change one of the four routes while the sampler runs. Route indices use the
-same order as the array.
-
-Use `Sampler::new_with_audio_output_routes_and_buffer_frames(routes, frames)`
-to choose a native output buffer size as well. The output devices must support
-the requested size. The sampler uses that size when switching devices and
-reopening a stream. `set_audio_device()` is for the single-output sampler made
-with `Sampler::new()`; use `set_audio_output_route()` for a routed sampler.
-
-## Control playback from another thread
-
-Get a controller after creating the sampler, then clone it into any thread that
-needs to control playback. Clones share the same sampler controls.
-
-```rust,no_run
-use samplerlib::sampler::{PlaybackError, Sampler};
-
-fn main() -> Result<(), PlaybackError> {
-    let mut sampler = Sampler::new()?;
-    let events = sampler.listen().ok_or("sampler is already being listened to")?;
-    let controller = sampler.get_controller();
-    let control_thread = std::thread::spawn({
-        let controller = controller.clone();
-        move || {
-            controller.start()?;
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            controller.set_bpm(104.0)?;
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            controller.stop()
-        }
-    });
-    for event in events {
-        eprintln!("{event:?}");
-    }
-    control_thread.join().map_err(|_| "controller thread panicked")??;
-    Ok(())
-}
-```
-
-`SamplerMessageQueue` remains available for setup commands. Attach a queue after
-creating the sampler with `sampler.attach_message_queue(queue)?`. The first
-`start()` begins playback from the
-first beat. `pause()` holds the playback position and the next `start()` resumes
-it. Repeated starts have no effect during playback. While playing, `stop()`
-finishes the current bar and stops before the next downbeat. When idle or paused,
-it stops immediately. The event channel sends `Stopped` and closes once the
-sampler has stopped. Create a new sampler to play again.
-
-Use `controller.playback_status()?` to read status from another thread.
-Controller methods return an error if their value is invalid or the sampler has
-been dropped.
-
-`controller.set_click_volume(0.5)` sets the volume of both click samples.
-`controller.set_guide_volume(0.5)` sets the volume of the spoken count-in.
-Both require audio output and accept values from `0.0` (mute) to `1.0`
-(full volume, the default). Changes apply to the next render buffer, including
-samples already playing.
-
-`controller.stop_guide()` mutes spoken count-ins and section cues while they
-continue on the playback timeline. `controller.start_guide()` unmutes them
-at the volume set by `set_guide_volume()`. Both controls require audio output and
-take effect on the next render buffer.
-
-## Mix and inspect playback
-
-Mute or unmute an individual mixer channel with `set_muted()` or `toggle_mute()`.
-The available channels are `MixerChannel::Click`, `Guide`, `Pad`, and `Track`.
-Volume controls remain independent of mute state; for example:
-
-```rust,ignore
-use samplerlib::sampler::MixerChannel;
-
-controller.set_muted(MixerChannel::Track, true)?;
-controller.set_muted(MixerChannel::Track, false)?;
-controller.toggle_mute(MixerChannel::Pad)?;
-```
-
-`controller.playback_status()` reports the transport state and BPM along with
-available mixer, pad, and track status. The mixer status includes meter, click
-mode and volume, guide state and volume, track volume, and per-channel mute
-state. Pad status includes its selected preset, key, volume, brightness,
-envelope settings, and whether it is playing. Track status includes its key,
-current phase, and section position when one is active.
-
-Tempo, meter, and click mode changes take effect on the next downbeat.
-Settings queued before playback apply on the first downbeat. The last pending
-value for each setting wins.
-
-```rust,ignore
-use samplerlib::sampler::{ClickMode, Meter};
-
-controller.set_bpm(104.0)?;
-controller.set_meter(Meter::SixEight)?;
-controller.set_click_mode(ClickMode::Hard)?;
-```
-
-Use `apply_changes()` when tempo, meter, click mode, or track changes need to land
-on the same downbeat. A section jump can also set whether the destination
-loops. Supply an ID to match the result to your request.
-
-```rust,ignore
-use samplerlib::sampler::{ClickMode, Meter, NextBarChange, SectionJump, TrackSelection};
-
-controller.apply_changes(NextBarChange {
-    id: 42,
-    bpm: Some(104.0),
-    meter: Some(Meter::SixEight),
-    click_mode: Some(ClickMode::Hard),
-    track: Some(TrackSelection::Select(track_id)),
-    section: Some(SectionJump { index: 1, looping: true }),
-    ..NextBarChange::default()
-})?;
-```
-
-Only one coordinated change can be pending. Another returns `WouldBlock`
-until the renderer takes it. Before playback, the target is the second bar.
-A coordinated change takes precedence over separate commands for the same
-fields at that downbeat. An unavailable section skips the whole coordinated
-change.
-
-Call `sampler.listen()` once to take the event receiver. On native builds,
-use `recv()` or iterate over the receiver to block until an event arrives.
-`Playing` and `Paused` report transport changes. `Stopped` is the final event.
-
-`SectionChanged` reports entry into a section with its track ID and zero-based
-index. It also reports when the active section clears. Standalone section
-jumps report `SectionJumped` or `SectionJumpSkipped`. Grouped changes report
-`NextBarApplied` or `NextBarSkipped` with the supplied ID. Section events
-follow the render timeline, which can run ahead of hardware playback.
-
-`controller.count_in()` plays numbered cue bank samples alongside the
-clicks for one bar starting on the next downbeat. A count-in queued before
-playback starts on the second downbeat. In 6/8 it plays 1 through 6 on the
-eighth notes. In 4/4 it plays 1 through 4 on the quarter notes. The count-in
-requires audio output and uses the meter that takes effect on its downbeat.
-
-Use a cue bank to replace the first spoken count with a section name.
-For example, the intro cue plays “Intro, two, three, four” in 4/4.
-Section count-ins use the existing output and guide volume. The last plain
-or section count-in requested before the downbeat takes effect.
-
-```rust,ignore
-let sampler = Sampler::new()?;
-let intro = sampler
-    .load_cues([CueConfig {
-        id: "intro".into(),
-        path: "audio/intro.wav".into(),
-    }])?
-    .into_iter()
-    .next()
-    .ok_or("Intro cue was not loaded")?;
-let controller = sampler.get_controller();
-controller.count_in_section(intro)?;
-controller.start()?;
-```
-
-Use `CueBank::load` with `CueConfig { id, path }` entries for custom WAVs.
-For encoded `.cuebank` data, load the library cuebank and register it directly:
-
-```rust,ignore
-let cues = samplerlib::cuebank::CueBank::load(&bytes, 48_000)?;
-let cue_ids = sampler.register_cue_bank(cues)?;
-```
-
-The sampler keeps the cues mono internally and converts them to the render
-sample rate. It aligns `anchor_sample` with the cue’s count-in beat by starting
-the full sample that many frames early; samples before the anchor remain as
-lead-in. WAV cues and cues registered from `Sample` use anchor zero.
-For offline alignment and dynamics processing of voice cues, see the
-[voice cue processing guide](process_voice_cue.md).
-
-## Play backing tracks
-
-Call `controller.set_track_volume(0.5)` to adjust the backing-track level
-independently of the click and guide. With audio output configured, the control
-accepts `0.0` (mute) through `1.0` (full volume, the default). Changes apply on
-the next render buffer and carry over when you switch tracks. A muted track
-continues playing in sync.
-
-Set `TrackConfig::offset_frames_till_first_beat`
-(signed source frames) and `TrackConfig::offset_beats_till_first_bar` (signed
-whole beats) to adjust alignment. The sampler uses the track BPM and source
-sample rate to round `offset_beats_till_first_bar` to the nearest source frame,
-then adds `offset_frames_till_first_beat`. A positive
-total places the first beat later in the source, a negative total places the
-first beat before the source begins, and zero places it at the start. When a
-track starts with a count-in, the track timeline begins one count-in bar early
-so the configured offset lands on the first beat as the count-in finishes.
-
-The configured offset marks the first musical downbeat. The sampler generates
-the preceding count-in when spoken cues are enabled or the track has sections.
-Longer pickups preserve the start of the recording by beginning playback on an
-earlier bar. For tracks with sections, subsequent cues play on the preceding
-section's last bar.
-
-Decode each track to a `Sample` and call
-`sampler.register_track(config, Some(sample))` to add it. Pass `None` for an
-arrangement that has no backing audio. `TrackConfig` contains playback settings
-and does not carry a file path. For WAV and MP3 files on disk, use
-`Sample::load_from_wave(path)` or
-`Sample::load_from_mp3(path)`. For in-memory data, use
-`Sample::from_wave_bytes(bytes)` or `Sample::from_mp3_bytes(bytes)`. Set
-`TrackConfig::key` and
-`TrackConfig::bpm` to the recording's original key and tempo. The track
-follows the sampler's BPM while keeping its pitch. Use `controller.set_bpm(72.0)`
-to change tempo on the next downbeat.
-
-Use the track's string `id` with the controller to select it. While playing, a
-switch takes effect at the next downbeat.
-
-Call `controller.set_key(MusicalKey::B)` to retune both the active track and
-tonic pad. The selection applies to subsequent tracks and pads. Until you
-select a key, tracks play in their original key.
-Track transposition uses the shortest semitone interval without affecting
-tempo. Signalsmith Stretch processes pitch and tempo changes together.
-Building the dependency requires a C++ compiler and libclang.
-
-```rust,no_run
-use samplerlib::sampler::{MusicalKey, PlaybackError, Sampler, TrackConfig};
-use samplerlib::Sample;
-
-fn main() -> Result<(), PlaybackError> {
-    let mut sampler = Sampler::new()?;
-    let events = sampler.listen().ok_or("sampler is already being listened to")?;
-    let center = String::from("center");
-    sampler.register_track(
-        TrackConfig::new(center.clone())
-            .with_bpm(66.0)
-            .with_key(MusicalKey::A),
-        Some(Sample::load_from_wave("audio/backing.wav")?),
-    )?;
-    let controller = sampler.get_controller();
-    controller.set_bpm(66.0)?;
-    controller.set_track(Some(center))?;
-    controller.start()?;
-    for event in events {
-        eprintln!("{event:?}");
-    }
-    Ok(())
-}
-```
-
-Call `set_track(Some(id))` before `start()` to start a track on the first
-downbeat. Pass the track's string ID. During playback, `set_track(Some(id))`
-switches or restarts the track on the next downbeat, and `set_track(None)`
-clears it at that boundary. The last selection queued for each downbeat wins.
-At the end of a WAV, the backing audio goes silent and the transport continues.
-Tracks, click, guide, and pads use the selected audio output. Their volume
-controls adjust the mix.
-
-Section timing and spoken cues continue for the configured bar counts even if
-the backing WAV ends before the arrangement does.
-
-Set `TrackConfig::sections` to the ordered sections in the song, or use an empty
-list when the track has no section arrangement.
-
-```rust,ignore
-sections: vec![
-    TrackSection {
-        name: "Verse 1".into(),
-        bars: 8,
-    },
-    TrackSection {
-        name: "Chorus".into(),
-        bars: 16,
-    },
-],
-```
-
-The sampler plays the first section count-in before the track starts. Later
-section count-ins play on the preceding section's last bar. With cues loaded using
-`sampler.load_cues(configs)`, the sampler
-matches section names to cue IDs after lowercasing and treating punctuation and
-other non-alphanumeric characters as spaces. It uses an exact match when possible
-or the longest cue ID that matches the beginning of the name. For example,
-`Verse 1 (repeat)` uses `verse-1`. With no matching cue or no cue bank, the sampler
-plays the plain count-in. A manual count-in queued for the same downbeat takes
-precedence. Restarting a track restarts its section sequence. The sampler counts
-transport bars, so match its meter to the recording. Read the metadata
-through `Sampler::list_tracks()`.
-
-During a section, call `controller.set_section_loop(true)` to repeat its
-backing audio and count-in until you call `controller.set_section_loop(false)`.
-The change takes effect on the next downbeat. Turning looping off lets the
-current pass finish and playback continue. Selecting, restarting, or clearing
-a track cancels the loop. The command has no effect when there is no active
-section.
-
-Call `controller.jump_to_section(index)` to start the selected track
-at that section on the next downbeat. Indices start at zero and follow
-`TrackConfig::sections`. The last jump queued for a downbeat takes precedence.
-A successful jump clears any active loop and plays the destination count-in.
-Call `set_section_loop(true)` for the same downbeat to loop the destination.
-The sampler calculates the destination from the track offset, track BPM, and
-transport meter at the jump. If there is no selected track or the index is
-absent, playback continues as scheduled. A destination can still advance the
-arrangement and its cue after the backing WAV ends; the backing audio remains
-silent from that point.
-
-Successful jumps and skipped destinations are reported as `SectionJumped` and
-`SectionJumpSkipped` events.
-
-## Play an arrangement without backing audio
-
-An arrangement uses the same track configuration whether or not it has backing
-audio. Load cue audio, register the arrangement with `None` for its sample, and
-select it like any other track. Its section timing follows the sampler BPM and
-meter.
-
-```rust,ignore
-use samplerlib::sampler::{CueConfig, PlaybackError, Sampler, TrackConfig, TrackSection};
-
-fn main() -> Result<(), PlaybackError> {
-    let mut sampler = Sampler::new()?;
-    let events = sampler.listen().ok_or("sampler is already being listened to")?;
-    sampler.load_cues([
-        CueConfig {
-            id: "verse".into(),
-            path: "audio/verse.wav".into(),
-        },
-        CueConfig {
-            id: "chorus".into(),
-            path: "audio/chorus.wav".into(),
-        },
-    ])?;
-    let arrangement = String::from("song");
-    sampler.register_track(
-        TrackConfig::new(arrangement.clone()).with_sections([
-            TrackSection {
-                name: "Verse 1".into(),
-                bars: 8,
-            },
-            TrackSection {
-                name: "Chorus".into(),
-                bars: 16,
-            },
-        ]),
-        None,
-    )?;
-    let controller = sampler.get_controller();
-    controller.set_bpm(66.0)?;
-    controller.set_track(Some(arrangement))?;
-    controller.start()?;
-    for event in events {
-        eprintln!("{event:?}");
-    }
-    Ok(())
-}
-```
-
-Section names use the same normalized cue matching for arrangements with and
-without backing audio. `set_track(None)` clears the selected arrangement at the
-next downbeat. `start_guide()` and `stop_guide()` control whether spoken cue
-audio is audible; they do not select or stop the arrangement.
-
-## Play tonic pads
-
-Load the audio into a `Sample`, configure its crossfade in `PadConfig`, and
-register it with `sampler.register_pad(config, sample)`. Pads always play and
-loop the entire sample. Use the config's string `id` with the controller to
-select it. Pad controls are methods on `SamplerController`.
-
-```rust,no_run
-use samplerlib::sample::Sample;
-use samplerlib::sampler::{LoopCrossfade, MusicalKey, PadConfig, PlaybackError, Sampler};
-
-fn main() -> Result<(), PlaybackError> {
-    let sample = Sample::load_from_wave("audio/pads/choir.wav")?;
-    let sampler = Sampler::new()?;
-    let choir = String::from("choir");
-    sampler.register_pad(
-        PadConfig {
-            id: choir.clone(),
-            key: MusicalKey::FSharp,
-            loop_crossfade_frames: 0,
-            crossfade: LoopCrossfade::EqualPower,
-            gain_db: 0.0,
-        },
-        sample,
-    )?;
-    let controller = sampler.get_controller();
-    controller.start_pad()?;
-    std::thread::sleep(std::time::Duration::from_secs(8));
-    controller.set_pad_and_key(choir, MusicalKey::D)?;
-    Ok(())
-}
-```
-
-The first registered pad and its key are selected initially. Use
-`set_key()` or `set_pad(Some(id))` to change one part of the selection; pass the
-pad's string ID. `set_pad(None)` stops pad playback.
-`set_pad_and_key()` updates both in one transition. `stop_pad()` releases the
-voices and keeps the selection for the next `start_pad()`. The controller's
-`stop()` still ends the session. `set_pad_volume()` accepts `0.0..=1.0` and smooths changes over
-20 ms. Attack and release default to 5,039 ms. Changes apply when the next
-attack or release begins, with a 5 ms minimum.
-
-Adjust the pad EQ during playback with
-`controller.set_pad_brightness(0.5)?`.
-Brightness persists across pad and key changes and across pad stop and start.
-Finite values are clamped to `0.0..=1.0`, and NaN and infinity return
-`InvalidInput`. The low-pass cutoff follows a logarithmic scale from 250 Hz to
-15 kHz, capped at 45% of the sampler's render rate. The default
-initial brightness is 1.0, with a 50 ms smoothing time constant. Set
-`initial_brightness`, `min_cutoff_hz`, `max_cutoff_hz`, and
-`smoothing_time_ms` in a `TonicPadEqConfig` and pass it to
-`sampler.set_tonic_pad_eq_config(config)` to change those defaults.
-
-`controller.pad_status()?` returns a snapshot as soon as the first pad is
-registered. Playback commands and controller setting changes appear in the
-snapshot after the render worker processes them.
-
-Pad audio continues while the metronome transport is idle. The pad-enabled
-sampler prepares audio on a worker with one 128-frame block of nominal
-lookahead. The audio output converts prepared samples to the selected device's
-sample rate. If output underruns, audio fades to silence and resumes at its
-current timeline position. A full pad command queue returns `WouldBlock`.
-
-### Configure a pad WAV
-
-The entire sample loops. Set `loop_crossfade_frames` to overlap its end with
-its beginning; zero makes a hard wrap. The overlap can be at most half the
-sample length. Use `Linear` if an equal-power overlap sounds louder with
-correlated material.
-
-```rust,no_run
-use samplerlib::sample::Sample;
-use samplerlib::sampler::{LoopCrossfade, MusicalKey, PadConfig, PlaybackError, Sampler};
-
-fn main() -> Result<(), PlaybackError> {
-    let sample = Sample::load_from_wave("room.wav")?;
-    let loop_crossfade_frames = sample.frames() / 10;
-    let room = PadConfig {
-        id: "room".into(),
-        key: MusicalKey::FSharp,
-        loop_crossfade_frames,
-        crossfade: LoopCrossfade::EqualPower,
-        gain_db: 0.0,
-    };
-    let sampler = Sampler::new()?;
-    sampler.register_pad(room, sample)?;
-    Ok(())
-}
-```
-
-`Sample::load_from_wave` decodes and resamples the audio before registration.
-Create a config for each sample you want to use. Pad gain is trimmed by a
-fixed bank-wide factor when needed, then reduced smoothly as voices overlap
-to keep their combined peak in range.
-Use the controller's click, guide, track, and pad volume methods to balance
-their shared output.
-
-### Detect chords
+Load bytes with `Sample::from_wave_bytes` or `Sample::from_mp3_bytes`.
+Pass the decoded stereo frames to the sampler. In the host callback, call
+`AudioSource::render` or `Routing::render_and_mix` and send the resulting
+audio to the browser. The host manages the audio context, output selection
+and any conversion from 48 kHz. Poll events with `try_recv()`.
+
+## Detect chords
 
 Build with the `bin` feature to use the chord command. Supply the major key,
-tempo, and beat offset in samples:
+tempo and beat offset in samples at the original rate. Use pitch classes
+from C = 0 to B = 11 for the key. See the [analysis workflow](cli.md#analyze-a-recording).
 
 ```sh
 cargo run --no-default-features --features bin -- chords song.mp3 \
@@ -604,11 +579,11 @@ four beats per bar. The BPM detector estimates a pulse without identifying
 the time signature. For example, 137 eighth notes per minute corresponds to
 `play --meter 6/8 --bpm 68.5 --track-bpm 68.5`. Playback uses quarter notes
 for whole-beat offsets too. Add any remaining eighth note to the frame
-offset at the track sample rate. Playback defaults to `--meter 4/4`.
+offset at 48 kHz after resampling. Playback defaults to `--meter 4/4`.
 
 Each beat includes a Nashville chord label when the analysis supports one,
 along with an observation class and confidence. Uncertain harmonic beats may
-still carry a chord label; silence and non-harmonic observations remain
+still carry a chord label. Silence and non-harmonic observations remain
 separate. The optional `--repetition-refinement` switch lets confident,
 acoustically similar passages contribute limited evidence to uncertain beats
 on a second decoding pass. Its output reports the eligible source passage
