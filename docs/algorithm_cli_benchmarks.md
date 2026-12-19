@@ -1,8 +1,8 @@
 # Audio algorithm CLI benchmarks
 
-These are results from running the release CLI in reference-assisted mode on
-the bundled `resources/center.mp3` and `resources/der_mich_sieht.mp3`
-recordings. They report BPM, beat offset, downbeat, key, and chord analysis.
+These measurements cover tempo, beat offset, downbeat, key, and chord
+analysis on two local recordings. The repository excludes the audio files.
+Use the [CLI guide](cli.md#analyze-a-recording) to analyze your own files.
 
 Measurements were taken on macOS arm64 with Rust 1.100.1 on 2026-12-17. The
 release binary was built with `--no-default-features --features bin`. Each
@@ -45,4 +45,4 @@ The track files are 48 kHz stereo. `center.mp3` is 465.433 seconds and
 11,107,437 bytes; `der_mich_sieht.mp3` is 355.933 seconds and 8,094,597 bytes.
 The BPM detector selected 264 BPM and 156 BPM, respectively; 66 BPM and 78 BPM
 were also high-scoring candidates, matching the supplied reference tempos at
-half the selected rates.
+one quarter and one half of the selected rates, respectively.

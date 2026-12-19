@@ -68,6 +68,7 @@ and `tempo_deviation_bpm` describe the refined grid. The deviation equals the
 estimated BPM minus the supplied BPM. A refined grid can be available even when
 the supplied BPM yields no reliable primary estimate.
 
-For compound meters such as 6/8, supply the BPM for the intended pulse, such as
-the dotted quarter note. Equal subdivisions can make the beat phase ambiguous.
-Check `alternative_offset` and confidence before using the phase for synchronization.
+For 6/8, choose the pulse that matches the next analysis step. Use eighth
+notes per minute when passing six beats per bar to the [downbeat detector](downbeat_detection.md).
+Equal subdivisions can make the beat phase ambiguous. Check `alternative_offset`
+and confidence before [converting the result for playback](cli.md#convert-analysis-to-playback).

@@ -2,14 +2,16 @@
 
 The optional `detect-downbeat` feature provides `DownbeatStreamAnalyzer` and
 `detect_downbeat` through `samplerlib::algorithms`. The analyzer accepts the
-sample rate, known BPM, sample offset of the beat grid, and a
+sample rate, known BPM, [beat offset](beat_offset_detection.md) in original-rate samples, and a
 `DetectDownbeatConfig` containing the meter. It processes mono PCM in chunks
 and retains beat-level acoustic features rather than the recording.
 
 The result reports `offset_beats_till_first_bar` using the sampler's signed
-`TrackConfig` convention. It can be copied directly into that field. A negative
-value places the first designated bar before beat-grid index zero; a positive
-value places it after that many beats. Values separated by the meter share a
+`TrackConfig` convention. Copy it directly when the analysis beat is a
+quarter note. For eighth-note grids, [convert the offset for playback](cli.md#convert-analysis-to-playback).
+
+A negative offset places the first bar before beat-grid index zero. A positive
+offset places it after that many beats. Values separated by the meter share a
 recurring bar phase but can describe different musical origins. The result
 includes recurring-phase confidence, signed-origin decision margin, and
 normalized score weights for the selected candidate, its actual runner-up,

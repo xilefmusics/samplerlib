@@ -7,38 +7,43 @@
 It combines a metronome, backing tracks, spoken cues, and looping tonic pads
 in one engine, with native audio output and a WebAssembly browser backend.
 
-The crate is currently `0.3.x`; its public API may change before `1.0`.
-
-## Features
-
-- 4/4 and 6/8 metronome with hard, soft, and weighted clicks, tempo changes,
-  count-ins, and changes scheduled on bar boundaries.
-- WAV and MP3 sample decoding, backing tracks with tempo and key adjustment,
-  and section guides with loops and scheduled jumps.
-- Named voice cues, lead-in alignment, and the `.cuebank` format for compact,
-  compressed cue collections.
-- Transposable tonic pads with looping, crossfades, volume envelopes, and
-  adjustable brightness.
-- Native device selection and separate click, pad, guide, and track output
-  routes; browser playback through CPAL's WebAudio backend.
-- Optional streaming beat-grid offset, musical downbeat, key and chord
-  detection, tempo detection, and spoken-cue processing.
+Use the [Rust guide](docs/guide.md) to embed playback in an application or
+the [CLI guide](docs/cli.md) to play and analyze WAV or MP3 files. For the
+published API, see [docs.rs](https://docs.rs/samplerlib).
 
 ## Install
 
-Install the crates.io release:
+Native playback requires a C++ compiler, libclang, and your platform's audio
+development libraries. On Ubuntu, install `g++`, `libclang-dev`, `libasound2-dev`,
+and `pkg-config`. For browser builds, follow the
+[WebAssembly setup](docs/guide.md#webassembly).
+
+Add the published release to your Rust project. The API may change before 1.0.
 
 ```sh
 cargo add samplerlib@0.3.1
 ```
 
-To build from the repository instead, use
-`cargo add --git https://github.com/xilefmusics/samplerlib samplerlib`.
+This README describes the repository. For chord and downbeat detection or
+the latest CLI options, use a checkout or add the Git dependency instead.
 
-## Quick start
+```sh
+cargo add --git https://github.com/xilefmusics/samplerlib samplerlib
+```
 
-Load click samples, create the sampler, and control playback through a cloned
-controller:
+## Play a metronome
+
+Place `hard.wav` and `soft.wav` in your working directory. From a repository
+checkout, try a 6/8 click at 150 eighth notes per minute. Press Ctrl-C to stop.
+
+```sh
+cargo run --features bin -- play --meter 6/8 --bpm 75 \
+  --click-hard hard.wav --click-soft soft.wav
+```
+
+For a native Rust application, this example plays a 4/4 click at 96 BPM
+through the default output. It requests a stop after five seconds and waits
+for the current bar to finish.
 
 ```rust,no_run
 use samplerlib::sample::Sample;
@@ -61,10 +66,6 @@ fn main() -> Result<(), PlaybackError> {
 }
 ```
 
-`Sampler::new()` opens the system default output. Native builds need the
-platform audio development libraries. The sampler's time-stretching dependency
-also needs a C++ compiler and libclang.
-
 ## Cargo features
 
 | Feature | Enabled by default | Adds |
@@ -80,98 +81,35 @@ also needs a C++ compiler and libclang.
 | `process-voice-cue` | No | Spoken-cue alignment and dynamics processing |
 | `wasm` | No | Sampler with CPAL's WebAudio backend for `wasm32-unknown-unknown` |
 
-The algorithm features can be built without the sampler and its audio device
-dependencies:
+For analysis without audio devices, disable default features and select only
+the algorithms you need. For example, to read files and estimate tempo, add
+this to `Cargo.toml`.
 
 ```toml
-samplerlib = { version = "0.3.1", default-features = false, features = ["detect-beat-offset", "detect-bpm", "detect-chords", "detect-downbeat", "detect-musical-key", "process-voice-cue"] }
+[dependencies.samplerlib]
+version = "0.3.1"
+default-features = false
+features = ["audio-reader", "detect-bpm"]
 ```
 
-Enable `audio-reader` to use `sample::AudioChunkReader::open` on WAV or MP3
-paths. It reports the sample rate and channel count, and `read_chunk()` returns
-interleaved `f32` samples in chunks of at most 4,096 frames. The `sampler` and
-`bin` features enable it automatically.
-
-Build the command line with `cargo build --no-default-features --features bin`.
-It provides `play`, `bpm`, `beat-offset`, `musical-key`, and `process-voice-cue`
-subcommands. The playback command uses the default audio output and runs until
-the process is interrupted. Provide any nonempty subset of click, pad, track,
-and guide inputs. Supply hard and soft clicks separately with `--click-hard`
-and `--click-soft`. Pad samples loop over their full length at root C unless
-`--pad-key` specifies the sample's actual root. Track source metadata defaults
-to 120 BPM, key C, and a zero beat offset; `--bpm` and `--key` set the sampler
-tempo and target key, while `--track-bpm`, `--track-key`,
-`--track-offset-frames-till-first-beat`, and
-`--track-offset-beats-till-first-bar` set the track source metadata. The frame
-offset is measured at the track's decoded sample rate. A
-guide requires both a JSON arrangement and a `.cuebank` file. Section names
-should match cue names in the bank. Count-in numbers use cues named `one`
-through `six` from the cue bank. When a track and guide are both selected,
-playback includes a one-bar lead-in so the guide speaks the first section before
-the track reaches its configured beat offset. With a guide arrangement loaded,
-the command lists its sections and repeatedly prompts for a one-based section
-number or `l` to loop the current section. Each number queues a jump to that
-section after the current section finishes, disabling its loop if needed. A
-later selection during the same section replaces the earlier one. Press Ctrl-D
-to stop playback.
-
-For example, `arrangement.json` can contain:
-
-```json
-{
-  "id": "song",
-  "sections": [
-    { "name": "Verse", "bars": 8 },
-    { "name": "Chorus", "bars": 16 }
-  ]
-}
-```
-
-Start a combination of sources like this:
-
-```sh
-cargo run --no-default-features --features bin -- play \
-  --click-hard hard.wav --click-soft weak.wav --pad tonic.wav --track backing.mp3 \
-  --bpm 96 --track-bpm 90 --key d --track-key c \
-  --track-offset-frames-till-first-beat 23194 --track-offset-beats-till-first-bar=-1 \
-  --guide-json arrangement.json --cuebank cues.cuebank
-```
-
-Algorithm commands accept WAV or MP3 audio. Beat offset also needs the track
-tempo, and voice cue processing writes a processed WAV file. Detection commands
-decode audio in chunks; beat offset uses a temporary PCM file for its final
-refinement. Voice cue processing still uses the algorithm's buffer-based API:
-
-```sh
-cargo run --no-default-features --features bin -- bpm track.mp3
-cargo run --no-default-features --features bin -- beat-offset track.wav --bpm 120
-cargo run --no-default-features --features bin -- downbeat track.mp3 --bpm 120 --beat-offset 0 --beats-per-bar 4
-cargo run --no-default-features --features bin -- chords track.mp3 --key 0 --bpm 120 --beat-offset 0
-cargo run --no-default-features --features bin -- chords track.mp3 --key 0 --bpm 120 --beat-offset 0 --bar-offset=-1
-cargo run --no-default-features --features bin -- musical-key track.mp3
-cargo run --no-default-features --features bin -- process-voice-cue intro.mp3 --output intro-processed.wav
-```
+Both `sampler` and `bin` enable `audio-reader`. Open a WAV or MP3 with
+`sample::AudioChunkReader::open` and call `read_chunk()` for up to 4,096
+frames of interleaved `f32` samples at a time.
 
 ## Documentation
 
-- [Usage guide](docs/guide.md): playback, controllers, tracks, cues, pads,
-  output routing, and WebAssembly.
-- [Beat offset detection](docs/beat_offset_detection.md): estimate beat phase
-  and optionally refine tempo over longer recordings.
-- [Musical downbeat detection](docs/downbeat_detection.md): estimate recurring
-  bar phase, signed first-bar offset, and alignment confidence.
-- [Musical key detection](docs/musical-key.md): estimate key, rank candidates,
-  and identify sustained changes in key.
-- [Voice cue processing](docs/process_voice_cue.md): align and prepare spoken
-  cues, inspect processing results, and handle review flags.
-- [CueBank format](docs/cuebank.md): named cues, anchors, binary layout, and
-  resource limits.
-- [Audio algorithm CLI benchmarks](docs/algorithm_cli_benchmarks.md): release
-  timings, peak memory, detector results, and chord coverage for the bundled
-  recordings.
-- [Contributing](CONTRIBUTING.md): development setup and project checks.
-- [Changelog](CHANGELOG.md)
-- [Security policy](SECURITY.md)
+| Guide | What it covers |
+| --- | --- |
+| [Command line](docs/cli.md) | All seven commands, interactive guides, and [6/8 timing](docs/cli.md#convert-analysis-to-playback) |
+| [Rust playback](docs/guide.md) | Controllers, tracks, cues, pads, output routing, and WebAssembly |
+| [Beat offset](docs/beat_offset_detection.md) | Beat phase and optional tempo refinement |
+| [Downbeat](docs/downbeat_detection.md) | Bar alignment, signed offsets, and confidence |
+| [Musical key](docs/musical-key.md) | Ranked candidates and sustained key changes |
+| [Voice cue processing](docs/process_voice_cue.md) | Spoken cue alignment, dynamics, and review flags |
+| [CueBank format](docs/cuebank.md) | Named cues, anchors, binary layout, and resource limits |
+| [CLI benchmarks](docs/algorithm_cli_benchmarks.md) | Timings, peak memory, and detection results |
+
+[Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
 
 ## License
 

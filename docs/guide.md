@@ -1,7 +1,9 @@
 # samplerlib usage guide
 
-This guide covers the library API. Build an application around
-`SamplerController` to change playback while it runs.
+Use the default `sampler` feature for playback. The native examples assume
+you have [installed the build dependencies](../README.md#install) and
+provided the audio files shown in each example. For terminal commands,
+see the [CLI guide](cli.md).
 
 ## Contents
 
@@ -10,10 +12,14 @@ This guide covers the library API. Build an application around
 - [Choose an audio output](#choose-an-audio-output)
 - [Control playback from another thread](#control-playback-from-another-thread)
 - [Mix and inspect playback](#mix-and-inspect-playback)
+- [Schedule changes and read events](#schedule-changes-and-read-events)
+- [Load cues and trigger count-ins](#load-cues-and-trigger-count-ins)
 - [Play backing tracks](#play-backing-tracks)
+- [Loop and jump between sections](#loop-and-jump-between-sections)
+- [Play an arrangement without backing audio](#play-an-arrangement-without-backing-audio)
 - [Play tonic pads](#play-tonic-pads)
 - [Configure a pad WAV](#configure-a-pad-wav)
-- [Detect chords](#detect-chords)
+- [Detect chords](cli.md#detect-chords)
 
 ## Start a sampler
 
@@ -177,8 +183,7 @@ fn main() -> Result<(), PlaybackError> {
 
 `SamplerMessageQueue` remains available for setup commands. Attach a queue after
 creating the sampler with `sampler.attach_message_queue(queue)?`. The first
-`start()` begins playback from the
-first beat. `pause()` holds the playback position and the next `start()` resumes
+`start()` begins playback from the first beat. `pause()` holds the playback position and the next `start()` resumes
 it. Repeated starts have no effect during playback. While playing, `stop()`
 finishes the current bar and stops before the next downbeat. When idle or paused,
 it stops immediately. The event channel sends `Stopped` and closes once the
@@ -219,6 +224,8 @@ mode and volume, guide state and volume, track volume, and per-channel mute
 state. Pad status includes its selected preset, key, volume, brightness,
 envelope settings, and whether it is playing. Track status includes its key,
 current phase, and section position when one is active.
+
+## Schedule changes and read events
 
 Tempo, meter, and click mode changes take effect on the next downbeat.
 Settings queued before playback apply on the first downbeat. The last pending
@@ -266,6 +273,8 @@ jumps report `SectionJumped` or `SectionJumpSkipped`. Grouped changes report
 `NextBarApplied` or `NextBarSkipped` with the supplied ID. Section events
 follow the render timeline, which can run ahead of hardware playback.
 
+## Load cues and trigger count-ins
+
 `controller.count_in()` plays numbered cue bank samples alongside the
 clicks for one bar starting on the next downbeat. A count-in queued before
 playback starts on the second downbeat. In 6/8 it plays 1 through 6 on the
@@ -292,10 +301,11 @@ controller.count_in_section(intro)?;
 controller.start()?;
 ```
 
-Use `CueBank::load` with `CueConfig { id, path }` entries for custom WAVs.
-For encoded `.cuebank` data, load the library cuebank and register it directly:
+Use `sampler.load_cues()` for custom WAVs. To load an encoded
+[cue bank](cuebank.md), read the bytes and register the decoded bank.
 
 ```rust,ignore
+let bytes = std::fs::read("cues.cuebank")?;
 let cues = samplerlib::cuebank::CueBank::load(&bytes, 48_000)?;
 let cue_ids = sampler.register_cue_bank(cues)?;
 ```
@@ -316,9 +326,11 @@ the next render buffer and carry over when you switch tracks. A muted track
 continues playing in sync.
 
 Set `TrackConfig::offset_frames_till_first_beat`
-(signed source frames) and `TrackConfig::offset_beats_till_first_bar` (signed
-whole beats) to adjust alignment. The sampler uses the track BPM and source
-sample rate to round `offset_beats_till_first_bar` to the nearest source frame,
+(signed frames at 48 kHz) and `TrackConfig::offset_beats_till_first_bar` (signed
+quarter notes) to adjust alignment. `Sample` resamples files to 48 kHz.
+[Convert analysis offsets](cli.md#convert-analysis-to-playback) before
+registering a track if the file rate or beat unit differs. The sampler uses
+the track BPM to convert the quarter notes to the nearest 48 kHz frame,
 then adds `offset_frames_till_first_beat`. A positive
 total places the first beat later in the source, a negative total places the
 first beat before the source begins, and zero places it at the start. When a
@@ -355,7 +367,7 @@ Building the dependency requires a C++ compiler and libclang.
 
 ```rust,no_run
 use samplerlib::sampler::{MusicalKey, PlaybackError, Sampler, TrackConfig};
-use samplerlib::Sample;
+use samplerlib::sample::Sample;
 
 fn main() -> Result<(), PlaybackError> {
     let mut sampler = Sampler::new()?;
@@ -371,6 +383,8 @@ fn main() -> Result<(), PlaybackError> {
     controller.set_bpm(66.0)?;
     controller.set_track(Some(center))?;
     controller.start()?;
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    controller.stop()?;
     for event in events {
         eprintln!("{event:?}");
     }
@@ -382,12 +396,14 @@ Call `set_track(Some(id))` before `start()` to start a track on the first
 downbeat. Pass the track's string ID. During playback, `set_track(Some(id))`
 switches or restarts the track on the next downbeat, and `set_track(None)`
 clears it at that boundary. The last selection queued for each downbeat wins.
-At the end of a WAV, the backing audio goes silent and the transport continues.
+At the end of a track, the backing audio goes silent and the transport continues.
 Tracks, click, guide, and pads use the selected audio output. Their volume
 controls adjust the mix.
 
 Section timing and spoken cues continue for the configured bar counts even if
-the backing WAV ends before the arrangement does.
+the backing audio ends before the arrangement does.
+
+## Loop and jump between sections
 
 Set `TrackConfig::sections` to the ordered sections in the song, or use an empty
 list when the track has no section arrangement.
@@ -424,16 +440,15 @@ current pass finish and playback continue. Selecting, restarting, or clearing
 a track cancels the loop. The command has no effect when there is no active
 section.
 
-Call `controller.jump_to_section(index)` to start the selected track
-at that section on the next downbeat. Indices start at zero and follow
-`TrackConfig::sections`. The last jump queued for a downbeat takes precedence.
-A successful jump clears any active loop and plays the destination count-in.
-Call `set_section_loop(true)` for the same downbeat to loop the destination.
-The sampler calculates the destination from the track offset, track BPM, and
-transport meter at the jump. If there is no selected track or the index is
-absent, playback continues as scheduled. A destination can still advance the
-arrangement and its cue after the backing WAV ends; the backing audio remains
-silent from that point.
+Call `controller.jump_to_section(index)` to queue a destination for the end
+of the current section. Indices start at zero in `TrackConfig::sections`.
+A later request replaces the pending destination. The sampler plays the
+destination count-in during the transition. Section timing can continue
+after the backing audio ends.
+
+For a jump on the next downbeat, use a `SectionJump` in
+[`apply_changes()`](#schedule-changes-and-read-events). Set its `looping`
+field to repeat the destination.
 
 Successful jumps and skipped destinations are reported as `SectionJumped` and
 `SectionJumpSkipped` events.
@@ -445,7 +460,7 @@ audio. Load cue audio, register the arrangement with `None` for its sample, and
 select it like any other track. Its section timing follows the sampler BPM and
 meter.
 
-```rust,ignore
+```rust,no_run
 use samplerlib::sampler::{CueConfig, PlaybackError, Sampler, TrackConfig, TrackSection};
 
 fn main() -> Result<(), PlaybackError> {
@@ -479,6 +494,8 @@ fn main() -> Result<(), PlaybackError> {
     controller.set_bpm(66.0)?;
     controller.set_track(Some(arrangement))?;
     controller.start()?;
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    controller.stop()?;
     for event in events {
         eprintln!("{event:?}");
     }
@@ -520,6 +537,9 @@ fn main() -> Result<(), PlaybackError> {
     controller.start_pad()?;
     std::thread::sleep(std::time::Duration::from_secs(8));
     controller.set_pad_and_key(choir, MusicalKey::D)?;
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    controller.stop_pad()?;
+    std::thread::sleep(std::time::Duration::from_secs(6));
     Ok(())
 }
 ```
@@ -587,31 +607,3 @@ fixed bank-wide factor when needed, then reduced smoothly as voices overlap
 to keep their combined peak in range.
 Use the controller's click, guide, track, and pad volume methods to balance
 their shared output.
-
-### Detect chords
-
-Build with the `bin` feature to use the chord command. Supply the major key,
-tempo, and beat offset in samples:
-
-```sh
-cargo run --no-default-features --features bin -- chords song.mp3 \
-  --key 6 --bpm 78 --beat-offset 23194
-```
-
-For 6/8, pass `--beats-per-bar 6` to both `downbeat` and `chords` and
-count eighth notes in `--bpm` and `--bar-offset`. Both commands default to
-four beats per bar. The BPM detector estimates a pulse without identifying
-the time signature. For example, 137 eighth notes per minute corresponds to
-`play --meter 6/8 --bpm 68.5 --track-bpm 68.5`. Playback uses quarter notes
-for whole-beat offsets too. Add any remaining eighth note to the frame
-offset at the track sample rate. Playback defaults to `--meter 4/4`.
-
-Each beat includes a Nashville chord label when the analysis supports one,
-along with an observation class and confidence. Uncertain harmonic beats may
-still carry a chord label; silence and non-harmonic observations remain
-separate. The optional `--repetition-refinement` switch lets confident,
-acoustically similar passages contribute limited evidence to uncertain beats
-on a second decoding pass. Its output reports the eligible source passage
-runs, source beats, supported target beats, and labels changed. It is off by
-default because it adds work and has not been shown to improve results
-consistently across recordings.
