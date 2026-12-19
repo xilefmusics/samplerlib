@@ -4,6 +4,13 @@ Notable changes to samplerlib are recorded here.
 
 ## Unreleased
 
+- Breaking change — `sampler::Sampler` now renders four 48 kHz stereo buses
+  from borrowed assets. Use `SamplerControl` for transport and controller
+  access, and `router::Router` for native output. Browser hosts supply their
+  own audio callback.
+- Enable `sampler`, `router` and `sampler-assets` independently or use the
+  defaults for all three. Both playback modules re-export `shared` audio types.
+
 ## 0.3.1
 
 - Add CLI controls to jump to a guide section or loop the current section.

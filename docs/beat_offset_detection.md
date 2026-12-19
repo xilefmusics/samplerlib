@@ -8,7 +8,9 @@ without the sampler.
 Use `BeatOffsetStreamAnalyzer` to estimate the phase of a constant beat grid in
 mono `f32` audio. The offset counts samples from the start of the stream and
 wraps within one beat at the supplied BPM. It identifies beat phase without
-determining the first beat of a bar. Results are available at the end of the stream.
+determining the first beat of a bar. Pass the result to [downbeat detection](downbeat_detection.md) at the same
+sample rate. [Convert the offset to 48 kHz](cli.md#convert-analysis-offsets-for-playback)
+before using it for playback.
 
 ```rust
 use samplerlib::algorithms::{

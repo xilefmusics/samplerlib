@@ -1,8 +1,10 @@
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::TryRecvError;
+use std::sync::OnceLock;
 
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use samplerlib::algorithms::{
@@ -11,12 +13,16 @@ use samplerlib::algorithms::{
     DetectMusicalKeyConfig, DownbeatStreamAnalyzer, MusicalKeyStreamAnalyzer, PcmSampleSource,
     ProcessVoiceCueConfig,
 };
-use samplerlib::sample::AudioChunkReader;
-use samplerlib::sample::Sample;
+use samplerlib::cuebank::CueBank;
+use samplerlib::router::{AudioInterface, AudioOutput, OutputPlan, OutputTarget, Router, Routing};
+use samplerlib::sample::{AudioChunkReader, Sample};
 use samplerlib::sampler::{
-    ClickMode, LoopCrossfade, Meter, MusicalKey, PadConfig, Sampler, SamplerController,
-    TrackConfig, TrackSection,
+    Bpm, Bus, ClickMode, ClickSampler, Cue, Guide, GuideSampler, GuideSection, Key, LoopCrossfade,
+    Meter, Pad, PadSampler, PlaybackCommand, Sampler, SamplerCommand, SamplerControl, SamplerError,
+    SamplerEvent, StereoFrame, Track, TrackSampler, Uuid, SAMPLE_RATE,
 };
+
+mod tui;
 
 const STREAM_CHUNK_SAMPLES: usize = 4_096;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -87,7 +93,7 @@ enum Command {
         )]
         preset: CuePreset,
     },
-    #[command(about = "Start sampler playback from optional audio sources")]
+    #[command(about = "Play audio with a live command prompt and event log")]
     Play(PlayOptions),
 }
 
@@ -144,7 +150,7 @@ enum CliMeter {
 impl From<CliMeter> for Meter {
     fn from(meter: CliMeter) -> Self {
         match meter {
-            CliMeter::FourFour => Self::FourFourEighths,
+            CliMeter::FourFour => Self::FourFour,
             CliMeter::SixEight => Self::SixEight,
         }
     }
@@ -175,8 +181,8 @@ struct PlayOptions {
     click_soft: Option<PathBuf>,
     #[arg(long, value_name = "SAMPLE", help = "Pad sample to loop")]
     pad: Option<PathBuf>,
-    #[arg(long, value_enum, help = "Root key of the pad sample")]
-    pad_key: Option<CliKey>,
+    #[arg(long, value_enum, default_value_t = CliKey::C, help = "Root key of the pad sample")]
+    pad_key: CliKey,
     #[arg(long, value_name = "AUDIO_FILE", help = "Backing track WAV or MP3")]
     track: Option<PathBuf>,
     #[arg(
@@ -195,22 +201,30 @@ struct PlayOptions {
     bpm: f64,
     #[arg(long, value_enum, help = "Target key for the pad or track")]
     key: Option<CliKey>,
-    #[arg(long, help = "Track source tempo in beats per minute")]
-    track_bpm: Option<f64>,
-    #[arg(long, value_enum, help = "Track source key")]
-    track_key: Option<CliKey>,
+    #[arg(
+        long,
+        default_value_t = 120.0,
+        help = "Track source tempo in beats per minute"
+    )]
+    track_bpm: f64,
+    #[arg(long, value_enum, default_value_t = CliKey::C, help = "Track source key")]
+    track_key: CliKey,
     #[arg(
         long,
         value_name = "FRAMES",
+        default_value_t = 0,
+        allow_negative_numbers = true,
         help = "Signed frame offset from the first beat in the track"
     )]
-    track_offset_frames_till_first_beat: Option<i64>,
+    track_offset_frames_till_first_beat: i64,
     #[arg(
         long,
         value_name = "BEATS",
+        default_value_t = 0,
+        allow_negative_numbers = true,
         help = "Signed whole-beat offset from the first bar in the track"
     )]
-    track_offset_beats_till_first_bar: Option<i64>,
+    track_offset_beats_till_first_bar: i64,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -234,20 +248,20 @@ enum CliKey {
     B,
 }
 
-impl From<CliKey> for MusicalKey {
+impl From<CliKey> for Key {
     fn from(key: CliKey) -> Self {
         match key {
             CliKey::C => Self::C,
-            CliKey::CSharp => Self::CSharp,
+            CliKey::CSharp => Self::Cs,
             CliKey::D => Self::D,
-            CliKey::DSharp => Self::DSharp,
+            CliKey::DSharp => Self::Ds,
             CliKey::E => Self::E,
             CliKey::F => Self::F,
-            CliKey::FSharp => Self::FSharp,
+            CliKey::FSharp => Self::Fs,
             CliKey::G => Self::G,
-            CliKey::GSharp => Self::GSharp,
+            CliKey::GSharp => Self::Gs,
             CliKey::A => Self::A,
-            CliKey::ASharp => Self::ASharp,
+            CliKey::ASharp => Self::As,
             CliKey::B => Self::B,
         }
     }
@@ -265,12 +279,168 @@ struct GuideSectionJson {
     bars: u32,
 }
 
-impl From<GuideJson> for TrackConfig {
-    fn from(guide: GuideJson) -> Self {
-        Self::new(guide.id).with_sections(guide.sections.into_iter().map(|section| TrackSection {
-            name: section.name,
-            bars: section.bars,
-        }))
+struct Arrangement {
+    id: String,
+    sections: Vec<GuideSection>,
+    names: Vec<String>,
+}
+
+impl Arrangement {
+    fn from_guide(guide: GuideJson, meter: Meter) -> io::Result<Self> {
+        if guide.id.trim().is_empty() || guide.sections.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Guide requires an ID and at least one section",
+            ));
+        }
+        let mut sections = Vec::with_capacity(guide.sections.len());
+        let mut names = Vec::with_capacity(guide.sections.len());
+        for section in guide.sections {
+            let beats = i32::try_from(section.bars)
+                .ok()
+                .and_then(|bars| bars.checked_mul(i32::from(meter.beats_per_bar())))
+                .filter(|beats| *beats > 0)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Invalid bar count for {}", section.name),
+                    )
+                })?;
+            sections.push(GuideSection::new(beats));
+            names.push(section.name);
+        }
+        Ok(Self {
+            id: guide.id,
+            sections,
+            names,
+        })
+    }
+}
+
+struct NamedCue {
+    name: String,
+    anchor: usize,
+    samples: Vec<StereoFrame>,
+}
+
+#[derive(Default)]
+struct PlaybackAssets {
+    click_hard: Option<Sample>,
+    click_soft: Option<Sample>,
+    track: Option<Sample>,
+    pad: Option<Sample>,
+    guide: Option<Arrangement>,
+    cues: Vec<NamedCue>,
+}
+
+impl PlaybackAssets {
+    fn load(options: &PlayOptions) -> Result<Self, Box<dyn Error>> {
+        let mut cues = Vec::new();
+        if let Some(path) = &options.cuebank {
+            let bank = CueBank::load_from_file(path, SAMPLE_RATE)?;
+            for (name, cue) in bank.iter() {
+                cues.push(NamedCue {
+                    name: name.to_owned(),
+                    anchor: cue.anchor_sample,
+                    samples: cue.samples.iter().map(|&value| [value; 2]).collect(),
+                });
+            }
+        }
+        let load = |path: &Option<PathBuf>| path.as_deref().map(load_sample).transpose();
+        Ok(Self {
+            click_hard: load(&options.click_hard)?,
+            click_soft: load(&options.click_soft)?,
+            track: load(&options.track)?,
+            pad: load(&options.pad)?,
+            guide: options
+                .guide_json
+                .as_deref()
+                .map(|path| load_guide_json(path, options.meter.into()))
+                .transpose()?,
+            cues,
+        })
+    }
+
+    fn sampler(&self, options: &PlayOptions) -> Result<Sampler<'_>, SamplerError> {
+        let mut sampler = Sampler::new();
+        sampler.send(SamplerCommand::SetBpm(Bpm::new(options.bpm)?))?;
+        sampler.set_meter(options.meter.into());
+        if let Some(key) = options.key {
+            sampler.set_key(key.into());
+        }
+
+        if let Some(sample) = &self.click_hard {
+            sampler.click_register_hard(sample.stereo_frames());
+        }
+        if let Some(sample) = &self.click_soft {
+            sampler.click_register_soft(sample.stereo_frames());
+        }
+        let mode = match (&self.click_hard, &self.click_soft) {
+            (Some(_), None) => ClickMode::Hard,
+            (None, Some(_)) => ClickMode::Soft,
+            _ => ClickMode::Weighted,
+        };
+        sampler.send(SamplerCommand::ClickSetMode(mode))?;
+
+        for cue in &self.cues {
+            sampler.register_named_cue(
+                Cue {
+                    id: Uuid::new_v4(),
+                    samples: &cue.samples,
+                },
+                &cue.name,
+                cue.anchor,
+            )?;
+        }
+
+        let mut track_id = None;
+        if let Some(sample) = &self.track {
+            let id = Uuid::new_v4();
+            sampler.track_register(Track {
+                id,
+                bpm: Bpm::new(options.track_bpm)?,
+                key: options.track_key.into(),
+                meter: options.meter.into(),
+                offset_frames_till_first_beat: options.track_offset_frames_till_first_beat,
+                offset_beats_till_first_bar: options.track_offset_beats_till_first_bar,
+                samples: sample.stereo_frames(),
+            })?;
+            track_id = Some(id);
+            sampler.playback(PlaybackCommand::SetVolume(Bus::Track, 0.8))?;
+        }
+        if let Some(guide) = &self.guide {
+            let id = Uuid::new_v4();
+            sampler.guide_register(Guide {
+                id,
+                track_id,
+                sections: &guide.sections,
+            })?;
+            for (section, name) in guide.sections.iter().zip(&guide.names) {
+                sampler.set_section_name(section.id, name)?;
+            }
+            sampler.guide_switch(Some(id))?;
+        } else if track_id.is_some() {
+            sampler.track_switch(track_id)?;
+        }
+        sampler.playback(PlaybackCommand::SetVolume(Bus::Guide, 0.8))?;
+
+        if let Some(sample) = &self.pad {
+            let id = Uuid::new_v4();
+            sampler.pad_register(Pad {
+                id,
+                key: options.pad_key.into(),
+                loop_crossfade_frames: 49_965.min(sample.frames() / 2),
+                crossfade: LoopCrossfade::EqualPower,
+                gain_db: 7.0,
+                samples: sample.stereo_frames(),
+            })?;
+            sampler.playback(PlaybackCommand::SetVolume(Bus::Pad, 0.2))?;
+            sampler.pad_set_brightness(0.4);
+            sampler.pad_set_attack_ms(5_000.0);
+            sampler.pad_set_release_ms(5_000.0);
+            sampler.pad_switch(Some(id))?;
+        }
+        Ok(sampler)
     }
 }
 
@@ -304,247 +474,98 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn run_play(options: PlayOptions) -> Result<(), Box<dyn Error>> {
-    let mut sampler = Sampler::new().map_err(|error| io::Error::other(error.to_string()))?;
+    static ASSETS: OnceLock<PlaybackAssets> = OnceLock::new();
+    let assets = PlaybackAssets::load(&options)?;
+    let assets = ASSETS.get_or_init(|| assets);
+    let mut sampler = assets.sampler(&options)?;
+    let controller = sampler
+        .controller()
+        .ok_or("Sampler controller is unavailable")?;
     let events = sampler
         .listen()
-        .ok_or_else(|| io::Error::other("sampler event receiver is unavailable"))?;
-    let controller = sampler.get_controller();
+        .ok_or("Sampler event receiver is unavailable")?;
+    let mut observer = sampler
+        .observer()
+        .ok_or("Sampler observer is unavailable")?;
+    let mut router = Router::new();
+    let interfaces = router.interfaces()?;
+    let device = interfaces
+        .iter()
+        .find(|device| device.is_default)
+        .ok_or("No default 48 kHz audio output")?;
+    router.set_plan(output_plan(device)?)?;
+    sampler.start()?;
+    router.start(sampler)?;
 
-    // click
-    if let Some(path) = options.click_hard.as_deref() {
-        sampler.register_click_hard(load_sample(path)?)?;
-    }
-    if let Some(path) = options.click_soft.as_deref() {
-        sampler.register_click_soft(load_sample(path)?)?;
-    }
-    controller.set_click_volume(1.0)?;
-    controller.set_click_mode(ClickMode::Weighted)?;
-
-    // cue
-    if let Some(path) = options.cuebank.as_deref() {
-        sampler.register_cue_bank(samplerlib::cuebank::CueBank::load_from_file(path, 48_000)?)?;
-    }
-
-    println!("loaded cues:");
-    for cue in sampler.list_cues()? {
-        println!("- {0}", cue.id)
-    }
-
-    // track + guide
-    let arrangement = options
-        .guide_json
-        .as_deref()
-        .map(load_guide_json)
-        .transpose()?;
-    let guide_sections = arrangement
-        .as_ref()
-        .map(|config| {
-            config
-                .sections
-                .iter()
-                .map(|section| section.name.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let sample = options.track.as_deref().map(load_sample).transpose()?;
-    if sample.is_some() || arrangement.is_some() {
-        let config = match (arrangement, options.track.as_deref()) {
-            (Some(mut config), Some(_)) => {
-                config.id = "audio".to_string();
-                config.bpm = options.track_bpm.ok_or("No track bpm")?;
-                config.key = options
-                    .track_key
-                    .map(MusicalKey::from)
-                    .ok_or("No track key")?;
-                config.offset_frames_till_first_beat = options
-                    .track_offset_frames_till_first_beat
-                    .ok_or("No track_offset_frames_till_first_beat")?;
-                config.offset_beats_till_first_bar = options
-                    .track_offset_beats_till_first_bar
-                    .ok_or("No track_offset_beats_till_first_bar")?;
-                config
-            }
-            (Some(config), None) => config,
-            (None, Some(path)) => TrackConfig::new(
-                path.file_name()
-                    .and_then(|s| s.to_str())
-                    .ok_or("No filename")?,
-            )
-            .with_bpm(options.track_bpm.ok_or("No track bpm")?)
-            .with_key(
-                options
-                    .track_key
-                    .map(MusicalKey::from)
-                    .ok_or("No track key")?,
-            )
-            .with_offset(
-                options
-                    .track_offset_frames_till_first_beat
-                    .ok_or("No track_offset_frames_till_first_beat")?,
-                options
-                    .track_offset_beats_till_first_bar
-                    .ok_or("No track_offset_beats_till_first_bar")?,
-            ),
-            (None, None) => unreachable!(),
-        };
-        sampler.register_track(config, sample)?;
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        return Ok(tui::run(
+            &mut router,
+            controller,
+            observer,
+            events,
+            assets.guide.as_ref(),
+            device,
+        )?);
     }
 
-    println!("loaded tracks:");
-    for track in sampler.list_tracks()? {
-        println!("- {0}", track.id);
-        controller.set_track(Some(track.id))?;
-        controller.set_track_volume(0.8)?;
-        controller.set_guide_volume(0.8)?;
+    for cue in &assets.cues {
+        println!("loaded cue: {}", cue.name);
     }
-
-    // pad
-    if let Some(path) = options.pad.as_deref() {
-        let sample = load_sample(path)?;
-        sampler.register_pad(
-            PadConfig {
-                id: "warm".to_string(),
-                key: options.pad_key.map(MusicalKey::from).ok_or("No pad key")?,
-                loop_crossfade_frames: 49965,
-                crossfade: LoopCrossfade::EqualPower,
-                gain_db: 7.0,
-            },
-            sample,
-        )?;
+    if let Some(guide) = &assets.guide {
+        println!("loaded guide: {}", guide.id);
     }
-
-    println!("loaded pads:");
-    for pad in sampler.list_pads()? {
-        println!("- {0}", pad.id);
-        controller.set_pad(Some(pad.id))?;
-        controller.start_pad()?;
-        controller.set_pad_volume(0.2)?;
-        controller.set_pad_brightness(0.4)?;
-        controller.set_pad_attack(5000.0)?;
-        controller.set_pad_release(5000.0)?;
-    }
-
-    controller.set_bpm(options.bpm)?;
-
-    if let Some(key) = options.key.map(MusicalKey::from) {
-        controller.set_key(key)?;
-    }
-
-    controller.set_meter(options.meter.into())?;
-    controller.start()?;
-
-    println!("audio devices:");
-    for (idx, device) in sampler.list_audio_devices()?.iter().enumerate() {
-        println!("- {0}", device.name());
-        controller.set_click_writer(idx)?;
-        controller.set_pad_writer(idx)?;
-        controller.set_guide_writer(idx)?;
-        controller.set_track_writer(idx)?;
-    }
-
-    print_playback_status(&controller)?;
-    if guide_sections.is_empty() {
-        for event in events {
-            eprintln!("sampler event: {event:?}");
+    println!("audio output: {}", device.name);
+    let mut reported = false;
+    loop {
+        while let Some(event) = router.try_event() {
+            eprintln!("output event: {event:?}");
         }
-    } else {
-        println!("Guide sections:");
-        for (index, section) in guide_sections.iter().enumerate() {
-            println!("{}. {section}", index + 1);
-        }
-        println!("Enter a section number to jump or l to loop the current section.");
-        println!("Press Ctrl-D to stop.");
-        let _event_listener = std::thread::spawn(move || {
-            for event in events {
+        match events.try_recv() {
+            Ok(event) => {
                 eprintln!("sampler event: {event:?}");
-            }
-        });
-        loop {
-            print!("Section number or l: ");
-            io::stdout().flush()?;
-            let mut input = String::new();
-            if io::stdin().read_line(&mut input)? == 0 {
-                break;
-            }
-            match parse_section_command(&input, guide_sections.len()) {
-                Some(SectionCommand::Jump(index)) => {
-                    controller.jump_to_section(index)?;
-                    println!(
-                        "Jump queued to section {}: {}",
-                        index + 1,
-                        guide_sections[index]
-                    );
+                if event.event == SamplerEvent::Stopped {
+                    return Ok(());
                 }
-                Some(SectionCommand::Loop) => {
-                    controller.loop_current_section()?;
-                    println!("Loop queued for the current section.");
-                }
-                None => eprintln!(
-                    "Enter a number from 1 to {}, or l to loop.",
-                    guide_sections.len()
-                ),
+            }
+            Err(TryRecvError::Disconnected) => return Ok(()),
+            Err(TryRecvError::Empty) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+        if !reported {
+            let state = observer.snapshot();
+            if state.position.frame > 0 {
+                println!(
+                    "bpm={}, key={}, meter={}, click={}, guide={}, track={}, pad={}",
+                    state.bpm.value(),
+                    state.key,
+                    state.meter,
+                    state.click_mode,
+                    state.current_guide.is_some(),
+                    state.current_track.is_some(),
+                    state.pad_playing
+                );
+                reported = true;
             }
         }
     }
-    Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SectionCommand {
-    Jump(usize),
-    Loop,
-}
-
-fn parse_section_command(input: &str, section_count: usize) -> Option<SectionCommand> {
-    if input.trim().eq_ignore_ascii_case("l") {
-        Some(SectionCommand::Loop)
-    } else {
-        parse_section_number(input, section_count).map(SectionCommand::Jump)
-    }
-}
-
-fn parse_section_number(input: &str, section_count: usize) -> Option<usize> {
-    input
-        .trim()
-        .parse::<usize>()
-        .ok()
-        .filter(|number| (1..=section_count).contains(number))
-        .map(|number| number - 1)
-}
-
-fn print_playback_status(controller: &SamplerController) -> io::Result<()> {
-    println!(
-        "pad(attack={0:?}, release={1:?}, brightness={2:?}, volume={3:?}, playing={4:?})",
-        controller.pad_attack()?,
-        controller.pad_release()?,
-        controller.pad_brightness()?,
-        controller.pad_volume()?,
-        controller.pad_playing()?
-    );
-    println!(
-        "guide(volume={0:?}, enabled={1:?})",
-        controller.guide_volume()?,
-        controller.guide_enabled()?
-    );
-    println!(
-        "click(volume={0:?}, mode={1:?})",
-        controller.click_volume()?,
-        controller.click_mode()?
-    );
-    println!(
-        "track(volume={0:?}, count={1:?}, toggle_pending={2:?})",
-        controller.track_volume()?,
-        controller.track_count()?,
-        controller.track_toggle_pending()?
-    );
-    println!(
-        "general(bpm={0:?}, key={1:?}, meter={2:?})",
-        controller.bpm()?,
-        controller.key()?,
-        controller.meter()?
-    );
-
-    Ok(())
+fn output_plan(device: &AudioInterface) -> Result<OutputPlan, Box<dyn Error>> {
+    let channels = device
+        .channel_counts
+        .iter()
+        .copied()
+        .filter(|&n| n >= 2)
+        .min();
+    let routing = match channels {
+        Some(2) => Routing::stereo(),
+        Some(n) => Routing::new(n, Routing::stereo().routes().to_vec())?,
+        None if device.channel_counts.contains(&1) => Routing::mono(1, 0)?,
+        None => return Err("No supported channels on the default audio output".into()),
+    };
+    Ok(OutputPlan::new(
+        OutputTarget::new(device.id, routing),
+        vec![],
+    )?)
 }
 
 fn load_sample(path: &Path) -> io::Result<Sample> {
@@ -564,11 +585,11 @@ fn load_sample(path: &Path) -> io::Result<Sample> {
     }
 }
 
-fn load_guide_json(path: &Path) -> io::Result<TrackConfig> {
+fn load_guide_json(path: &Path, meter: Meter) -> io::Result<Arrangement> {
     let bytes = fs::read(path)?;
     let guide = serde_json::from_slice::<GuideJson>(&bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    Ok(guide.into())
+    Arrangement::from_guide(guide, meter)
 }
 
 fn run_bpm(path: &Path) -> Result<(), Box<dyn Error>> {
@@ -1086,11 +1107,12 @@ impl Drop for PcmSpool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use samplerlib::router::{AudioBlock, InterfaceId};
 
     #[test]
     fn cli_meter_defaults_and_six_eight_alignment() {
         for (flags, meter) in [
-            (vec![], Meter::FourFourEighths),
+            (vec![], Meter::FourFour),
             (vec!["--meter", "6/8"], Meter::SixEight),
         ] {
             let Command::Play(options) =
@@ -1125,42 +1147,145 @@ mod tests {
         assert!(Args::try_parse_from(args.into_iter().chain(["--beats-per-bar", "0"])).is_err());
     }
 
+    fn play_options(args: &[&str]) -> PlayOptions {
+        let args = Args::parse_from(
+            ["samplerlib", "play"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        );
+        let Command::Play(options) = args.command else {
+            unreachable!()
+        };
+        options
+    }
+
+    fn first_frame(sampler: &mut Sampler<'_>) -> StereoFrame {
+        sampler.start().unwrap();
+        let [click, guide, track, pad] = &mut [[[0.0; 2]; 1]; 4];
+        let mut output = [0.0; 2];
+        Routing::stereo()
+            .render_and_mix(
+                sampler,
+                AudioBlock::new(click, guide, track, pad).unwrap(),
+                &mut output,
+            )
+            .unwrap();
+        output
+    }
+
     #[test]
-    fn guide_json_maps_to_a_track_arrangement_with_named_sections() {
+    fn standalone_guide_runs_without_a_backing_track() {
         let guide = serde_json::from_str::<GuideJson>(
-            r#"{"id":"song","sections":[{"name":"Verse","bars":8}]}"#,
+            r#"{"id":"song","sections":[{"name":"Intro","bars":1}]}"#,
         )
         .unwrap();
-        let config = TrackConfig::from(guide);
-        assert_eq!(config.id, "song");
-        assert_eq!(
-            config.sections,
-            vec![TrackSection {
-                name: "Verse".into(),
-                bars: 8,
-            }]
-        );
+        let assets = PlaybackAssets {
+            guide: Some(Arrangement::from_guide(guide, Meter::FourFour).unwrap()),
+            ..Default::default()
+        };
+        let mut sampler = assets.sampler(&play_options(&[])).unwrap();
+        first_frame(&mut sampler);
+        assert!(sampler.guide_current().unwrap().track_id.is_none());
+        assert!(sampler.track_current().is_none());
     }
 
     #[test]
-    fn section_input_maps_numbers_and_loop_command() {
-        assert_eq!(parse_section_command("1", 3), Some(SectionCommand::Jump(0)));
-        assert_eq!(
-            parse_section_command(" 3\n", 3),
-            Some(SectionCommand::Jump(2))
-        );
-        assert_eq!(parse_section_command("l", 3), Some(SectionCommand::Loop));
-        assert_eq!(parse_section_command("L", 3), Some(SectionCommand::Loop));
-        assert_eq!(parse_section_command("0", 3), None);
-        assert_eq!(parse_section_command("4", 3), None);
-        assert_eq!(parse_section_command("verse", 3), None);
+    fn guide_and_track_start_together_with_a_named_count_in() {
+        let guide = serde_json::from_str::<GuideJson>(
+            r#"{"id":"song","sections":[{"name":"Verse 1","bars":8}]}"#,
+        )
+        .unwrap();
+        let assets = PlaybackAssets {
+            guide: Some(Arrangement::from_guide(guide, Meter::FourFour).unwrap()),
+            cues: vec![NamedCue {
+                name: "verse".into(),
+                anchor: 0,
+                samples: vec![[0.5; 2]],
+            }],
+            track: Some(Sample::from_samples(vec![0.25; 2048]).unwrap()),
+            ..Default::default()
+        };
+        let options = play_options(&[
+            "--bpm",
+            "96",
+            "--track-bpm",
+            "90",
+            "--track-key",
+            "f#",
+            "--track-offset-frames-till-first-beat",
+            "32010",
+            "--track-offset-beats-till-first-bar",
+            "-1",
+        ]);
+        let mut sampler = assets.sampler(&options).unwrap();
+        let output = first_frame(&mut sampler);
+        assert_eq!(output, [0.4; 2]);
+        let track = sampler.track_current().unwrap();
+        assert_eq!(track.key, Key::Fs);
+        assert_eq!(track.first_bar_frame(SAMPLE_RATE), 10);
+        let guide = sampler.guide_current().unwrap();
+        assert_eq!(guide.track_id, Some(track.id));
+        assert_eq!(guide.sections[0].duration_beats, 32);
+        assert_eq!(sampler.bpm().value(), 96.0);
     }
 
     #[test]
-    fn cli_keys_map_to_sampler_keys() {
-        assert_eq!(MusicalKey::from(CliKey::C), MusicalKey::C);
-        assert_eq!(MusicalKey::from(CliKey::FSharp), MusicalKey::FSharp);
-        assert_eq!(MusicalKey::from(CliKey::ASharp), MusicalKey::ASharp);
+    fn invalid_section_lengths_are_rejected() {
+        for bars in [0, u32::MAX] {
+            let guide = GuideJson {
+                id: "song".into(),
+                sections: vec![GuideSectionJson {
+                    name: "Verse".into(),
+                    bars,
+                }],
+            };
+            assert!(Arrangement::from_guide(guide, Meter::FourFour).is_err());
+        }
+    }
+
+    #[test]
+    fn single_click_short_pad_and_track_use_playback_defaults() {
+        let assets = PlaybackAssets {
+            click_soft: Some(Sample::from_samples(vec![0.25, 0.5]).unwrap()),
+            pad: Some(Sample::from_samples(vec![0.0; 2048]).unwrap()),
+            track: Some(Sample::from_samples(vec![0.0; 2048]).unwrap()),
+            ..Default::default()
+        };
+        let mut sampler = assets.sampler(&play_options(&["--key", "bb"])).unwrap();
+        let output = first_frame(&mut sampler);
+        assert_eq!(output, [0.25, 0.5]);
+        assert_eq!(sampler.key(), Key::As);
+        assert_eq!(sampler.click_mode(), ClickMode::Soft);
+        assert!(sampler.pad_active());
+        assert_eq!(sampler.pad_current().unwrap().key, Key::C);
+        let track = sampler.track_current().unwrap();
+        assert_eq!(track.key, Key::C);
+        assert_eq!(track.bpm.value(), 120.0);
+        assert_eq!(track.first_bar_frame(SAMPLE_RATE), 0);
+    }
+
+    #[test]
+    fn output_mix_fits_the_device_and_prefers_stereo() {
+        let mut device = AudioInterface {
+            id: InterfaceId(7),
+            name: "Test".into(),
+            is_default: true,
+            channel_counts: vec![1, 2, 8],
+        };
+        let plan = output_plan(&device).unwrap();
+        assert_eq!(plan.primary().interface, device.id);
+        assert_eq!(plan.primary().routing, Routing::stereo());
+        device.channel_counts = vec![1];
+        assert_eq!(
+            output_plan(&device).unwrap().primary().routing,
+            Routing::mono(1, 0).unwrap()
+        );
+        device.channel_counts = vec![8];
+        let plan = output_plan(&device).unwrap();
+        assert_eq!(plan.primary().routing.channels(), 8);
+        assert_eq!(plan.primary().routing.routes(), Routing::stereo().routes());
+        device.channel_counts.clear();
+        assert!(output_plan(&device).is_err());
     }
 
     #[test]

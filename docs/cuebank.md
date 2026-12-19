@@ -1,33 +1,39 @@
 # CueBank
 
-`samplerlib::cuebank::CueBank` stores named mono `f32` cues in memory and serializes them into a `.cuebank` byte buffer. File helpers are optional conveniences; `load` and `save` are the primary interfaces. A loaded bank contains decoded PCM and does not retain compressed data.
+Enable `sampler-assets` to use `samplerlib::cuebank::CueBank`.
+A bank stores named mono `f32` cues in memory and serializes them into a `.cuebank` byte buffer. File helpers are optional conveniences; `load` and `save` are the primary interfaces. A loaded bank contains decoded PCM and does not retain compressed data.
 
 ```rust
 use std::sync::Arc;
 use samplerlib::cuebank::{Cue, CueBank};
 
-let mut bank = CueBank::new(48_000);
-bank.insert(
-    "chorus",
-    Cue {
-        samples: Arc::from(vec![0.0f32; 48_000]),
-        anchor_sample: 1_440,
-    },
-)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut bank = CueBank::new(48_000);
+    bank.insert(
+        "chorus",
+        Cue {
+            samples: Arc::from(vec![0.0f32; 48_000]),
+            anchor_sample: 1_440,
+        },
+    )?;
 
-let bytes = bank.save()?;
-let loaded = CueBank::load(&bytes, 48_000)?;
-let cue = loaded.get("chorus").unwrap();
+    let bytes = bank.save()?;
+    let loaded = CueBank::load(&bytes, 48_000)?;
+    let cue = loaded.get("chorus").unwrap();
+    assert_eq!(cue.anchor_sample, 1_440);
+    Ok(())
+}
 ```
 
 Downloaded bytes can be passed directly to `CueBank::load(&bytes, engine_sample_rate)`. The module has no networking dependency.
 
-Register a loaded bank with `Sampler::register_cue_bank`. The sampler keeps
-the cues mono and resamples them to its render rate. It aligns each
-`anchor_sample` with the cue's count-in beat by starting the full sample that
-many frames early, so audio before the anchor plays as lead-in. WAV cues and
-cues registered from `Sample` use anchor zero. For offline spoken-cue alignment
-and guidance on choosing an anchor, see [voice cue processing](process_voice_cue.md).
+For playback, load the bank at `samplerlib::sampler::SAMPLE_RATE`. Convert
+each mono cue into stereo frames with `cue.samples.iter().map(|&v| [v; 2])`
+and collect them into a vector. Keep these vectors alive while the sampler
+borrows them. For each entry, pass a `samplerlib::sampler::Cue` with a fresh
+UUID and the borrowed frames to `sampler.register_named_cue(cue, name, anchor_sample)`.
+The anchor aligns speech with the count-in beat. Use zero for a cue with no
+lead-in. For offline alignment, see [voice cue processing](process_voice_cue.md).
 
 ## Binary layout
 

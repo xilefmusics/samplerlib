@@ -1,19 +1,16 @@
 pub mod algorithms;
-#[cfg(feature = "sampler")]
+#[cfg(feature = "sampler-assets")]
 pub mod cuebank;
-#[cfg(feature = "sampler")]
-pub mod devices {
-    pub use crate::sampler::AudioDevice;
-}
-#[cfg(any(feature = "sampler", feature = "bin", feature = "audio-reader"))]
+#[cfg(feature = "router")]
+pub mod router;
+#[cfg(feature = "audio-reader")]
 pub mod sample;
-#[cfg(all(
-    feature = "process-voice-cue",
-    not(any(feature = "sampler", feature = "bin", feature = "audio-reader"))
-))]
+#[cfg(all(feature = "process-voice-cue", not(feature = "audio-reader")))]
 mod sample;
 #[cfg(feature = "sampler")]
 pub mod sampler;
+#[cfg(feature = "shared")]
+pub mod shared;
 
 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
 #[no_mangle]
