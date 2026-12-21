@@ -28,16 +28,14 @@ counts, section loops, output routing and all six analysis and processing comman
 
 ## Install
 
-The playback API in this checkout differs from the
-[published 0.3.1 API](https://docs.rs/samplerlib/0.3.1/samplerlib/).
-To use these examples in a neighboring Rust project, point Cargo at this checkout.
+Install [samplerlib 0.4.0](https://docs.rs/samplerlib/0.4.0/samplerlib/) in your Rust project.
 
 ```sh
-cargo add samplerlib --path ../samplerlib
+cargo add samplerlib@0.4.0
 ```
 
-Adjust the path to your clone. For the published release, use
-`cargo add samplerlib@0.3.1`.
+To use a local checkout, run `cargo add samplerlib --path ../samplerlib`
+and adjust the path to your clone.
 
 ## Render your first block
 

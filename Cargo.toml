@@ -1,6 +1,6 @@
 [package]
 name = "samplerlib"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "A real-time audio sampler with metronome, tracks, cues, and tonic pads"
 license = "AGPL-3.0-only"
