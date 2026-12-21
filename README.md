@@ -28,10 +28,10 @@ counts, section loops, output routing and all six analysis and processing comman
 
 ## Install
 
-Install [samplerlib 0.4.0](https://docs.rs/samplerlib/0.4.0/samplerlib/) in your Rust project.
+Install [samplerlib 0.4.1](https://docs.rs/samplerlib/0.4.1/samplerlib/) in your Rust project.
 
 ```sh
-cargo add samplerlib@0.4.0
+cargo add samplerlib@0.4.1
 ```
 
 To use a local checkout, run `cargo add samplerlib --path ../samplerlib`

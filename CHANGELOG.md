@@ -4,6 +4,11 @@ Notable changes to samplerlib are recorded here.
 
 ## Unreleased
 
+## 0.4.1
+
+- Add `Router::interface_for_sink` so browser apps can reuse an existing
+  audio output device ID without reopening the device picker.
+
 ## 0.4.0
 
 - Breaking change — `sampler::Sampler` now renders four 48 kHz stereo buses
