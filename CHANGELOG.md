@@ -4,10 +4,17 @@ Notable changes to samplerlib are recorded here.
 
 ## Unreleased
 
+## 0.4.0
+
 - Breaking change — `sampler::Sampler` now renders four 48 kHz stereo buses
   from borrowed assets. Use `SamplerControl` for transport and controller
-  access, and `router::Router` for native output. Browser hosts supply their
-  own audio callback.
+  access, and `router::Router` for native or browser output.
+- Add Web Audio playback on WebAssembly with output device and channel
+  selection where supported.
+- Crossfade section jumps during the count-in.
+- Add chord and downbeat detection to the library and CLI.
+- Support 6/8 playback and configurable beats per bar for chord detection
+  in the CLI.
 - Enable `sampler`, `router` and `sampler-assets` independently or use the
   defaults for all three. Both playback modules re-export `shared` audio types.
 
