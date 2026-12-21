@@ -94,19 +94,19 @@ impl<S> Router<S> {
         can_prompt()
     }
 
+    pub fn interface_for_sink(&mut self, key: &str) -> InterfaceId {
+        if key.is_empty() || key == "default" {
+            return Self::DEFAULT_INTERFACE;
+        }
+        let index = self.ids.iter().position(|id| id == key).unwrap_or_else(|| {
+            self.ids.push(key.to_owned());
+            self.ids.len() - 1
+        });
+        InterfaceId(index as u64)
+    }
+
     fn remember(&mut self, device: Device) -> AudioInterface {
-        let key = device.device_id();
-        let index = if key == "default" {
-            0
-        } else {
-            self.ids
-                .iter()
-                .position(|id| *id == key)
-                .unwrap_or_else(|| {
-                    self.ids.push(key);
-                    self.ids.len() - 1
-                })
-        };
+        let index = self.interface_for_sink(&device.device_id()).0 as usize;
         let name = device.label();
         self.interface(
             index,

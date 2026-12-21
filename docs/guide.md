@@ -573,6 +573,9 @@ Browser device access and playback are asynchronous. The browser
 `Router<S>` has inherent async methods in place of the synchronous
 `AudioOutput` implementation. Call the picker directly from a user gesture.
 For a separate Play button, retain the router and selected ID between clicks.
+If your application already has a browser output device ID, pass it to
+`router.interface_for_sink(device_id)` to get an ID for this router.
+The browser checks permission when opening the output.
 
 ```rust
 use samplerlib::router::{
